@@ -197,7 +197,7 @@ This tool combines software preservation work made possible by research shared a
 
 **Nintendo Switch Engine (NX):**
 
-* **Core Logic:** Based on the [firmware_downloader.py](https://github.com/THZoria/NX_Firmware/blob/main/firmware_downloader.py) script; *code sourced from an unidentified original author and shared via `THZoria*`.
+* **Core Logic:** Based on the [firmware_downloader.py](https://github.com/THZoria/NX_Firmware/blob/main/firmware_downloader.py) script; *code sourced from an unidentified original author and shared via `THZoria`.*
 * **Version Lists:** Leverages data structures from **8BitWonder** ([Nintendo Switch Firmware Datfile](https://gbatemp.net/download/nintendo-switch-firmware-datfile.36558/)) to identify correct firmware versions (referenced for informational purposes, though not directly integrated into the script's execution).
 
 ---
