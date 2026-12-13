@@ -1,0 +1,9 @@
+.env_ok
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.local.spec
+TriCoreDownloader_*_x64.spec
