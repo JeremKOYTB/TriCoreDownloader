@@ -5,8 +5,14 @@ import struct
 import hashlib
 import tempfile
 import logging
+import wave
 from array import array
+
+
+from .Languages.locales import detect_system_language, get_locale_dict
 from PyQt6.QtCore import (
+    QCoreApplication,
+    QEvent,
     QUrl,
     QObject,
     QTimer,
@@ -26,8 +32,46 @@ from PyQt6.QtMultimedia import (
 
 logger = logging.getLogger("TriCoreBoot")
 
+
+def _text(key):
+    return get_locale_dict(detect_system_language()).get(key, key)
+
 BGM_TYPES = ("Running", "WelcomeLoop", "WelcomeIntro")
 INFINITE_LOOP_TYPES = ("Running", "WelcomeLoop")
+_OUTPUT_IDLE_MS = 45000
+_WAKE_EVENTS = frozenset((
+    QEvent.Type.Enter,
+    QEvent.Type.MouseButtonPress,
+    QEvent.Type.KeyPress,
+    QEvent.Type.Wheel,
+    QEvent.Type.WindowActivate,
+))
+
+
+if sys.platform == "win32":
+    os.environ.setdefault("QT_MEDIA_BACKEND", "windows")
+
+
+def _is_virtual_machine():
+    sources = (
+        ("/proc/cpuinfo", ("hypervisor",)),
+        ("/sys/class/dmi/id/sys_vendor", ("qemu", "vmware", "innotek", "parallels")),
+        ("/sys/class/dmi/id/product_name", ("virtual", "vmware", "kvm")),
+    )
+    for path, markers in sources:
+        try:
+            with open(path, encoding="utf-8", errors="ignore") as handle:
+                content = handle.read().lower()
+        except OSError:
+            continue
+        if any(marker in content for marker in markers):
+            return True
+    return False
+
+
+if sys.platform.startswith("linux") and _is_virtual_machine():
+    os.environ.setdefault("PULSE_LATENCY_MSEC", "120")
+    os.environ.setdefault("PIPEWIRE_LATENCY", "4096/48000")
 
 
 class _FallbackMediaPlayer(QObject):
@@ -42,6 +86,10 @@ class _FallbackMediaPlayer(QObject):
             default_dev = QMediaDevices.defaultAudioOutput()
             if not default_dev.isNull():
                 self._audio_output.setDevice(default_dev)
+            else:
+                outputs = QMediaDevices.audioOutputs()
+                if outputs and not outputs[0].isNull():
+                    self._audio_output.setDevice(outputs[0])
         except Exception:
             pass
         self._player.setAudioOutput(self._audio_output)
@@ -50,7 +98,6 @@ class _FallbackMediaPlayer(QObject):
         self._cancelled = False
         self._manual_stop = False
         self._play_on_ready = False
-        self._was_interrupted = False
         self._is_bgm = False
         self._infinite_loop = False
         self._restarting_loop = False
@@ -184,7 +231,6 @@ class _FallbackMediaPlayer(QObject):
         self._restarting_loop = True
         try:
             self._manual_stop = False
-            self._was_interrupted = False
             self._audio_output.setMuted(False)
 
             if (
@@ -201,11 +247,10 @@ class _FallbackMediaPlayer(QObject):
                 except Exception:
                     pass
 
-            if self._player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
-                self._player.setPosition(0)
-            else:
-                self._player.setPosition(0)
-                self._player.play()
+            if self._player.playbackState() != QMediaPlayer.PlaybackState.StoppedState:
+                self._player.stop()
+            self._player.setPosition(0)
+            self._player.play()
         finally:
             self._restarting_loop = False
 
@@ -234,6 +279,8 @@ class AudioManager(QObject):
         self.running_player_to_fade = None
         self._is_transitioning = False
         self._start_wait_retries = 0
+        self._sound_effect_broken = False
+        self._last_event_sound_ts = 0.0
 
         self._fading_players = set()
         self._fade_tick_ms = 35
@@ -274,7 +321,45 @@ class AudioManager(QObject):
 
         self.bgm_anim = QPropertyAnimation(self, b"bgm_fade", self)
 
+        self._output_keeper = None
+        self._output_idle_timer = QTimer(self)
+        self._output_idle_timer.setSingleShot(True)
+        self._output_idle_timer.setInterval(_OUTPUT_IDLE_MS)
+        self._output_idle_timer.timeout.connect(self._release_output)
+        app = QCoreApplication.instance()
+        if sys.platform == "win32" and app is not None:
+            app.installEventFilter(self)
+
         self._preload_boot_sound()
+
+        self._warm_up_queue = []
+        if not sys.platform.startswith("linux"):
+            first = self._normalize_console((config or {}).get("console_mode", "NX"))
+            consoles = sorted(("NX", "CTR", "CAFE"), key=lambda name: name != first)
+            self._warm_up_queue = [("TriCore", "Test", "Test.wav"), ("TriCore", "Reset", "Reset.wav")]
+            self._warm_up_queue[:0] = [(first, "Click", None)] if first in consoles else []
+            self._warm_up_queue += [
+                (name, sound_type, None)
+                for name in consoles
+                for sound_type in ("Click", "Boot", "Start", "STOP", "Succes", "Meh", "Fail")
+            ]
+            QTimer.singleShot(250, self._warm_up_next)
+
+    def _warm_up_next(self):
+        if not self._warm_up_queue or self._sound_effect_broken:
+            return
+        console, sound_type, filename = self._warm_up_queue.pop(0)
+        if sound_type not in self.console_players.get(console, {}):
+            self._get_player(console, sound_type, filename)
+        QTimer.singleShot(25, self._warm_up_next)
+
+    def _waiting_intro_player(self, console):
+        players = self.console_players.get(console, {})
+        for sound_type in ("Start", "Click"):
+            player = players.get(sound_type)
+            if player and (player.isPlaying() or getattr(player, "_play_on_ready", False)):
+                return player
+        return None
 
     def _on_bgm_watchdog_tick(self):
         if self.is_stopped or self.global_volume <= 0.0 or self._is_transitioning:
@@ -282,8 +367,8 @@ class AudioManager(QObject):
 
         if self.current_sequence == "DOWNLOADING" and self.active_console:
             cons_dict = self.console_players.get(self.active_console, {})
-            start_p = cons_dict.get("Start") or cons_dict.get("Click")
-            if start_p and (start_p.isPlaying() or getattr(start_p, "_play_on_ready", False)):
+            start_p = self._waiting_intro_player(self.active_console)
+            if start_p:
                 if (time.monotonic() - getattr(start_p, "_last_play_ts", 0.0)) < 3.5:
                     return
 
@@ -308,11 +393,65 @@ class AudioManager(QObject):
                 if not loop_p.isPlaying() and not getattr(loop_p, "_play_on_ready", False):
                     self._force_play(loop_p, is_bgm=True, stop_others=False)
 
+    def eventFilter(self, obj, event):
+        if event.type() in _WAKE_EVENTS:
+            self._hold_output()
+        return False
+
+    def _silence_path(self):
+        path = os.path.join(self._wav_cache_dir, "silence.wav")
+        if not os.path.isfile(path):
+            try:
+                os.makedirs(self._wav_cache_dir, exist_ok=True)
+                with wave.open(path, "wb") as out:
+                    out.setnchannels(2)
+                    out.setsampwidth(2)
+                    out.setframerate(48000)
+                    out.writeframes(bytes(48000 * 4))
+            except OSError:
+                return ""
+        return path
+
+    def _hold_output(self):
+        if self.global_volume <= 0.0 or self._sound_effect_broken:
+            return
+        self._output_idle_timer.start()
+        if self._output_keeper is None:
+            path = self._silence_path()
+            if not path:
+                return
+            keeper = QSoundEffect(self)
+            keeper.setSource(QUrl.fromLocalFile(path))
+            keeper.setLoopCount(QSoundEffect.Loop.Infinite.value)
+            keeper.setVolume(0.01)
+            self._output_keeper = keeper
+        if not self._output_keeper.isPlaying():
+            self._output_keeper.play()
+
+    def _release_output(self):
+        self._output_idle_timer.stop()
+        keeper, self._output_keeper = self._output_keeper, None
+        if keeper is not None:
+            keeper.stop()
+            keeper.deleteLater()
+
     def _on_audio_outputs_changed(self):
+        self._release_output()
+        if self._sound_effect_broken:
+            self._sound_effect_broken = False
+            for players in list(self.console_players.values()):
+                for sound_type, player in list(players.items()):
+                    if player and sound_type not in BGM_TYPES and not player.isPlaying():
+                        self._cleanup_player(player)
+                        players.pop(sound_type, None)
         try:
             default_dev = QMediaDevices.defaultAudioOutput()
             if default_dev.isNull():
-                return
+                outputs = QMediaDevices.audioOutputs()
+                if outputs and not outputs[0].isNull():
+                    default_dev = outputs[0]
+                else:
+                    return
             for p_dict in list(self.console_players.values()):
                 for _, player in list(p_dict.items()):
                     if not player or getattr(player, "_cancelled", False):
@@ -326,8 +465,7 @@ class AudioManager(QObject):
                         try:
                             player.setAudioDevice(default_dev)
                         except Exception:
-                            if not player.isPlaying():
-                                player._was_interrupted = True
+                            logger.debug("Audio device change failed", exc_info=True)
         except Exception:
             pass
 
@@ -342,24 +480,25 @@ class AudioManager(QObject):
 
         try:
             with open(file_path, "rb") as f:
-                raw = f.read()
-
-            if len(raw) < 44 or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
-                return file_path
-
-            if (
-                raw[12:16] == b"fmt "
-                and struct.unpack_from("<I", raw, 16)[0] == 16
-                and struct.unpack_from("<H", raw, 20)[0] == 1
-                and struct.unpack_from("<H", raw, 34)[0] == 16
-                and raw[36:40] == b"data"
-            ):
-                ch_cnt = struct.unpack_from("<H", raw, 22)[0]
-                blk_align = max(2, ch_cnt * 2)
-                d_sz = struct.unpack_from("<I", raw, 40)[0]
-                if 44 + d_sz == len(raw) and (d_sz % blk_align) == 0:
-                    self._normalized_wav_cache[file_path] = file_path
+                header = f.read(44)
+                if len(header) < 44 or header[:4] != b"RIFF" or header[8:12] != b"WAVE":
                     return file_path
+
+                if (
+                    header[12:16] == b"fmt "
+                    and struct.unpack_from("<I", header, 16)[0] == 16
+                    and struct.unpack_from("<H", header, 20)[0] == 1
+                    and struct.unpack_from("<H", header, 34)[0] == 16
+                    and header[36:40] == b"data"
+                ):
+                    ch_cnt = struct.unpack_from("<H", header, 22)[0]
+                    blk_align = max(2, ch_cnt * 2)
+                    d_sz = struct.unpack_from("<I", header, 40)[0]
+                    if 44 + d_sz == os.fstat(f.fileno()).st_size and (d_sz % blk_align) == 0:
+                        self._normalized_wav_cache[file_path] = file_path
+                        return file_path
+
+                raw = header + f.read()
 
             pos = 12
             fmt_data = None
@@ -434,33 +573,35 @@ class AudioManager(QObject):
 
             os.makedirs(self._wav_cache_dir, exist_ok=True)
             stat_info = os.stat(file_path)
-            digest = hashlib.md5(
+            digest = hashlib.sha256(
                 f"{file_path}:{stat_info.st_mtime_ns}:{stat_info.st_size}:v2".encode("utf-8")
             ).hexdigest()[:16]
             cached_path = os.path.join(self._wav_cache_dir, f"{digest}_{os.path.basename(file_path)}")
 
             if not os.path.isfile(cached_path) or os.path.getsize(cached_path) <= 44:
-                byte_rate = sample_rate * block_align
-                data_size = len(out_pcm)
+                byte_rate = int(sample_rate * block_align)
+                data_size = int(len(out_pcm))
                 header = struct.pack(
                     "<4sI4s4sIHHIIHH4sI",
                     b"RIFF",
-                    36 + data_size,
+                    int(36 + data_size),
                     b"WAVE",
                     b"fmt ",
                     16,
                     1,
-                    num_channels,
-                    sample_rate,
-                    byte_rate,
-                    block_align,
+                    int(num_channels),
+                    int(sample_rate),
+                    int(byte_rate),
+                    int(block_align),
                     16,
                     b"data",
-                    data_size,
+                    int(data_size),
                 )
-                with open(cached_path, "wb") as out_f:
+                part_path = f"{cached_path}.{os.getpid()}.part"
+                with open(part_path, "wb") as out_f:
                     out_f.write(header)
                     out_f.write(out_pcm)
+                os.replace(part_path, cached_path)
 
             self._normalized_wav_cache[file_path] = cached_path
             return cached_path
@@ -634,7 +775,7 @@ class AudioManager(QObject):
     def _index_sound_directory(self):
         self._files_index.clear()
         if not os.path.isdir(self.base_path):
-            logger.warning(f"Répertoire audio introuvable : {self.base_path}")
+            logger.warning(_text("log_audio_folder_missing").format(self.base_path))
             return
         for root, _, files in os.walk(self.base_path):
             for file in files:
@@ -737,6 +878,7 @@ class AudioManager(QObject):
             return
 
         if self.global_volume == 0.0:
+            self._release_output()
             self._stop_all_audio_only(force_all=True, smooth=False)
             return
 
@@ -807,29 +949,53 @@ class AudioManager(QObject):
 
         self.console_players.setdefault(console, {})[sound_type] = fallback
         fallback.setSource(QUrl.fromLocalFile(os.path.abspath(file_path)))
+        if want_play and fallback.status() == QSoundEffect.Status.Ready:
+            fallback._play_on_ready = False
+            self._start_player_now(fallback)
         return fallback
 
     def _verify_sfx_started(self, player, console, sound_type, play_ts):
-        if (
-            not player
-            or getattr(player, "_cancelled", False)
-            or getattr(player, "_manual_stop", False)
-            or isinstance(player, _FallbackMediaPlayer)
-            or getattr(player, "_last_play_ts", 0.0) != play_ts
-            or self.global_volume <= 0.0
-        ):
+        try:
+            if (
+                not player
+                or getattr(player, "_cancelled", False)
+                or getattr(player, "_manual_stop", False)
+                or isinstance(player, _FallbackMediaPlayer)
+                or getattr(player, "_last_play_ts", 0.0) != play_ts
+                or getattr(player, "_has_played", False)
+                or self.global_volume <= 0.0
+            ):
+                return
+
+            if not player.isPlaying():
+                self._sound_effect_broken = True
+                player._play_on_ready = True
+                promoted = self._promote_to_fallback_player(player, console, sound_type)
+                if promoted and promoted.status() == QSoundEffect.Status.Ready:
+                    self._start_player_now(promoted)
+        except RuntimeError:
             return
 
-        if not player.isPlaying() and player.status() == QSoundEffect.Status.Error:
-            player._play_on_ready = True
-            self._promote_to_fallback_player(player, console, sound_type)
+    def _kick_fallback_if_waiting(self, player):
+        try:
+            if (
+                player
+                and not getattr(player, "_cancelled", False)
+                and not getattr(player, "_manual_stop", False)
+                and getattr(player, "_play_on_ready", False)
+                and not player.isPlaying()
+                and self.global_volume > 0.0
+            ):
+                player._play_on_ready = False
+                self._start_player_now(player)
+        except RuntimeError:
+            return
 
     def _start_player_now(self, player):
         now = time.monotonic()
         self._cancel_player_fade(player)
         player._play_on_ready = False
         player._manual_stop = False
-        player._was_interrupted = False
         if getattr(player, "_infinite_loop", False):
             try:
                 player.setLoopCount(QSoundEffect.Loop.Infinite)
@@ -838,7 +1004,10 @@ class AudioManager(QObject):
         player.setMuted(False)
         self._apply_player_volume(player)
         player._last_play_ts = now
+        player._has_played = False
         player.play()
+        if player.isPlaying():
+            player._has_played = True
         if not isinstance(player, _FallbackMediaPlayer):
             cons = getattr(player, "_console_name", self.active_console or "TriCore")
             s_type = getattr(player, "_sound_type", "")
@@ -864,7 +1033,7 @@ class AudioManager(QObject):
             else:
                 player._play_on_ready = False
                 src = getattr(player, "_file_path", "")
-                logger.warning(f"Erreur de lecture audio pour {console}/{sound_type} ({src}).")
+                logger.warning(_text("log_audio_play_failed").format(console, sound_type, src))
 
     def _stop_player(self, player):
         if not player or getattr(player, "_cancelled", False):
@@ -875,7 +1044,6 @@ class AudioManager(QObject):
         player._play_on_ready = False
         player._manual_stop = True
         if player.isPlaying():
-            player._was_interrupted = True
             player.stop()
 
     def _cleanup_player(self, player):
@@ -904,7 +1072,8 @@ class AudioManager(QObject):
 
     def switch_console(self, console):
         target = self._normalize_console(console)
-        self._cancel_fades()
+        if self.current_sequence not in ("WELCOME", "DOWNLOADING"):
+            self._cancel_fades()
 
         if self.active_console == target:
             self.preload_console_sounds(target)
@@ -916,13 +1085,19 @@ class AudioManager(QObject):
                     if p and (p.isPlaying() or getattr(p, "_play_on_ready", False)):
                         if s_type == "Test":
                             continue
+                        if getattr(p, "_is_bgm", False) and self.current_sequence == "WELCOME" and cons == "TriCore":
+                            continue
                         self._fade_out_player(p, duration_ms=220)
 
         self.active_console = target
-        self.preload_console_sounds(target)
+        QTimer.singleShot(150, lambda t=target: self.preload_console_sounds(t) if self.active_console == t else None)
 
     def preload_console_sounds(self, console):
         cons = self._normalize_console(console)
+        done = self.__dict__.setdefault("_preloaded_consoles", set())
+        if cons in done:
+            return
+        done.add(cons)
         if cons == "TriCore":
             for s_type, fname in (
                 ("Startup", "Boot.wav"),
@@ -936,7 +1111,7 @@ class AudioManager(QObject):
                     self._ensure_standard_pcm16_wav(raw_p)
             return
 
-        for s_type in ("Boot", "Click", "Start", "Running", "Succes", "Fail", "STOP"):
+        for s_type in ("Boot", "Click", "Start", "Running", "Succes", "Meh", "Fail", "STOP"):
             raw_p = self._resolve_file_path(cons, s_type)
             if raw_p:
                 self._ensure_standard_pcm16_wav(raw_p)
@@ -968,7 +1143,12 @@ class AudioManager(QObject):
         play_file_path = self._ensure_standard_pcm16_wav(raw_file_path)
         is_bgm = sound_type in BGM_TYPES
         is_inf = sound_type in INFINITE_LOOP_TYPES
-        use_media_player = is_bgm or (not play_file_path.lower().endswith(".wav"))
+        use_media_player = (
+            is_bgm
+            or (not play_file_path.lower().endswith(".wav"))
+            or sys.platform.startswith("linux")
+            or getattr(self, "_sound_effect_broken", False)
+        )
 
         if use_media_player:
             player = _FallbackMediaPlayer(self)
@@ -978,12 +1158,15 @@ class AudioManager(QObject):
                 default_dev = QMediaDevices.defaultAudioOutput()
                 if not default_dev.isNull():
                     player.setAudioDevice(default_dev)
+                else:
+                    outputs = QMediaDevices.audioOutputs()
+                    if outputs and not outputs[0].isNull():
+                        player.setAudioDevice(outputs[0])
             except Exception:
                 pass
 
         player._cancelled = False
         player._manual_stop = False
-        player._was_interrupted = False
         player._console_name = cons
         player._sound_type = sound_type
         player._custom_filename = custom_filename
@@ -1072,13 +1255,18 @@ class AudioManager(QObject):
         player._infinite_loop = s_type_self in INFINITE_LOOP_TYPES
         player._custom_volume = custom_volume
         player._cancelled = False
+        player._manual_stop = False
         player._fade_factor = 1.0
         player._fading_out = False
 
         st = player.status()
         if st == QSoundEffect.Status.Error:
-            player._play_on_ready = True
-            player = self._promote_to_fallback_player(player, cons_self, s_type_self)
+            if not isinstance(player, _FallbackMediaPlayer):
+                self._sound_effect_broken = True
+                player._play_on_ready = True
+                player = self._promote_to_fallback_player(player, cons_self, s_type_self)
+                if player and player.status() == QSoundEffect.Status.Ready:
+                    self._start_player_now(player)
             return player
 
         if st == QSoundEffect.Status.Ready:
@@ -1086,6 +1274,16 @@ class AudioManager(QObject):
         else:
             player._play_on_ready = True
             player._last_play_ts = now
+            if not isinstance(player, _FallbackMediaPlayer):
+                QTimer.singleShot(
+                    100,
+                    lambda p=player, c=cons_self, t=s_type_self, ts=now: self._verify_sfx_started(p, c, t, ts),
+                )
+            else:
+                QTimer.singleShot(
+                    120,
+                    lambda p=player: self._kick_fallback_if_waiting(p),
+                )
 
         return player
 
@@ -1136,15 +1334,15 @@ class AudioManager(QObject):
 
     def _on_start_sound_timeout(self):
         if self.current_sequence == "DOWNLOADING" and self.active_console:
-            start_p = self.console_players.get(self.active_console, {}).get("Start")
+            start_p = self._waiting_intro_player(self.active_console)
             if (
                 start_p
                 and start_p.isPlaying()
                 and not getattr(start_p, "_fading_out", False)
-                and self._start_wait_retries < 3
+                and self._start_wait_retries < 2
             ):
                 self._start_wait_retries += 1
-                self.start_fallback_timer.start(800)
+                self.start_fallback_timer.start(500)
                 return
 
             running = self._get_player(self.active_console, "Running")
@@ -1153,6 +1351,12 @@ class AudioManager(QObject):
                 self._schedule_running_fade(running)
 
     def _on_playback_changed(self, player, console, sound_type):
+        try:
+            is_playing = player.isPlaying()
+        except RuntimeError:
+            return
+        if is_playing:
+            player._has_played = True
         if (
             getattr(player, "_cancelled", False)
             or getattr(player, "_manual_stop", False)
@@ -1162,7 +1366,7 @@ class AudioManager(QObject):
         ):
             return
 
-        if not player.isPlaying():
+        if not is_playing:
             if self.current_sequence == "DOWNLOADING" and self.active_console == console:
                 if sound_type in ("Start", "Click"):
                     if self.start_fallback_timer.isActive():
@@ -1191,6 +1395,7 @@ class AudioManager(QObject):
         self._bgm_watchdog_timer.stop()
         self.is_stopped = False
         self.current_sequence = "RESET"
+        self._last_event_sound_ts = time.monotonic()
         if self.global_volume <= 0.0:
             return
         player = self._get_player("TriCore", "Reset", "Reset.wav")
@@ -1284,26 +1489,29 @@ class AudioManager(QObject):
     @pyqtSlot(str)
     def play_console_click(self, console):
         target = self._normalize_console(console)
-        if self.current_sequence == "DOWNLOADING" and not self.is_stopped and self.active_console == target:
-            running_p = self.console_players.get(target, {}).get("Running")
-            start_p = self.console_players.get(target, {}).get("Start")
-            if (running_p and running_p.isPlaying()) or (start_p and start_p.isPlaying()):
-                return
-
-        self._bgm_watchdog_timer.stop()
-        self.switch_console(target)
+        self._last_event_sound_ts = 0.0
+        if self.current_sequence not in ("DOWNLOADING", "WELCOME"):
+            self._bgm_watchdog_timer.stop()
+            self.current_sequence = "CLICK"
+            self.switch_console(target)
+        else:
+            self.preload_console_sounds(target)
         self.is_stopped = False
-        self.current_sequence = "CLICK"
         if self.global_volume <= 0.0:
             return
-        player = self._get_player(self.active_console, "Click")
+        player = self._get_player(target, "Click")
         if player:
-            self._force_play(player, fade_others_ms=180)
+            self._force_play(player, stop_others=False, fade_others_ms=0)
 
     @pyqtSlot(str)
     def play_start_sequence(self, console):
         self.switch_console(console)
-        self._stop_all_audio_only(force_all=False, smooth=False)
+        click_player = self._get_player(self.active_console, "Click")
+        click_is_playing = bool(click_player and click_player.isPlaying())
+        if not click_is_playing:
+            self._stop_all_audio_only(force_all=False, smooth=True)
+        else:
+            self._cancel_fades()
         self.is_stopped = False
         self.current_sequence = "DOWNLOADING"
         self._start_wait_retries = 0
@@ -1312,24 +1520,47 @@ class AudioManager(QObject):
         if self.global_volume <= 0.0:
             return
 
-        player_start = self._get_player(self.active_console, "Start")
         running = self._get_player(self.active_console, "Running")
         if running:
             self._cancel_player_fade(running)
 
-        if not player_start or not getattr(player_start, "_file_path", None):
-            player_start = self._get_player(self.active_console, "Click")
+        if not click_is_playing:
+            player_start = self._get_player(self.active_console, "Start")
+            if not player_start or not getattr(player_start, "_file_path", None):
+                player_start = click_player
 
-        if not player_start or not getattr(player_start, "_file_path", None):
-            if running:
-                self._force_play(running, is_bgm=True, fade_others_ms=0)
-                self._schedule_running_fade(running)
+            if not player_start or not getattr(player_start, "_file_path", None):
+                if running:
+                    self._force_play(running, is_bgm=True, fade_others_ms=0)
+                    self._schedule_running_fade(running)
+            else:
+                self._force_play(player_start, fade_others_ms=0)
+                self.start_fallback_timer.start(1500)
         else:
-            self._force_play(player_start, fade_others_ms=0)
             self.start_fallback_timer.start(1500)
 
+    @pyqtSlot(str)
+    def play_loading_loop(self, console):
+        self.switch_console(console)
+        self._cancel_fades()
+        self.is_stopped = False
+        self.current_sequence = "DOWNLOADING"
+        self._start_wait_retries = 0
+        self._bgm_watchdog_timer.start()
+
+        if self.global_volume <= 0.0:
+            return
+
+        running = self._get_player(self.active_console, "Running")
+        if running:
+            self._cancel_player_fade(running)
+            self._force_play(running, is_bgm=True, fade_others_ms=0)
+            self._schedule_running_fade(running)
+
     @pyqtSlot(str, bool)
-    def play_result(self, console, success):
+    @pyqtSlot(str, bool, bool)
+    def play_result(self, console, success, partial=False):
+        self._last_event_sound_ts = time.monotonic()
         self._bgm_watchdog_timer.stop()
         self.switch_console(console)
         self._stop_all_audio_only(force_all=False, smooth=False)
@@ -1339,7 +1570,7 @@ class AudioManager(QObject):
         if self.global_volume <= 0.0:
             return
 
-        state = "Succes" if success else "Fail"
+        state = ("Meh" if partial else "Succes") if success else "Fail"
         player_result = self._get_player(self.active_console, state)
         if not player_result or not getattr(player_result, "_file_path", None):
             player_result = self._get_player(self.active_console, "Success" if success else "Error")
@@ -1348,6 +1579,7 @@ class AudioManager(QObject):
 
     @pyqtSlot(str)
     def play_stop(self, console):
+        self._last_event_sound_ts = time.monotonic()
         self._bgm_watchdog_timer.stop()
         self.switch_console(console)
         self._stop_all_audio_only(force_all=False, smooth=False)
@@ -1358,7 +1590,7 @@ class AudioManager(QObject):
             return
 
         player_stop = self._get_player(self.active_console, "STOP")
-        if not player_stop or not getattr(player_result_or_stop := player_stop, "_file_path", None):
+        if not player_stop or not getattr(player_stop, "_file_path", None):
             player_stop = self._get_player(self.active_console, "Stop")
         if player_stop:
             self._force_play(player_stop, fade_others_ms=0)
@@ -1375,6 +1607,20 @@ class AudioManager(QObject):
         if player_test:
             self._force_play(player_test, stop_others=False)
 
+    @pyqtSlot()
+    def play_hey_sound(self, from_dialog_open=False):
+        if self.global_volume <= 0.0:
+            return
+        now = time.monotonic()
+        if from_dialog_open and (now - getattr(self, "_last_event_sound_ts", 0.0)) < 2.0:
+            return
+        existing = self.console_players.get("TriCore", {}).get("Hey")
+        if existing and (now - getattr(existing, "_last_play_ts", 0.0)) < 0.05:
+            return
+        player_hey = self._get_player("TriCore", "Hey", "Hey.wav")
+        if player_hey:
+            self._force_play(player_hey, stop_others=False)
+
     def _stop_all_audio_only(self, force_all=False, smooth=True):
         self._cancel_fades()
         self._is_transitioning = True
@@ -1382,7 +1628,7 @@ class AudioManager(QObject):
             for _, players in list(self.console_players.items()):
                 for sound_type, player in list(players.items()):
                     if player:
-                        if not force_all and sound_type == "Test":
+                        if not force_all and sound_type in ("Test", "Hey"):
                             continue
                         if (
                             smooth
@@ -1408,6 +1654,7 @@ class AudioManager(QObject):
         self._stop_all_audio_only(force_all=False, smooth=True)
 
     def cleanup(self):
+        self._warm_up_queue.clear()
         self._bgm_watchdog_timer.stop()
         self._cancel_fades()
         if self._player_fade_timer.isActive():

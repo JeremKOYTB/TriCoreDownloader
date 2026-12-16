@@ -1,157 +1,722 @@
 import os
+import re
 import sys
 import stat
 import shutil
+import math
 import time
 import subprocess
-import json
-from datetime import datetime
 from PyQt6.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
+    QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QProgressBar,
     QComboBox, QLineEdit, QMenu, QMessageBox, QWidget,
-    QGraphicsOpacityEffect, QApplication, QTextEdit,
-    QScrollArea, QFrame, QWidgetAction, QSizePolicy
+    QGraphicsOpacityEffect, QApplication, QScrollArea, QFrame, QWidgetAction
 )
 from PyQt6.QtCore import (
-    QTimer, pyqtSignal, Qt, QPoint, QSize, QPropertyAnimation,
-    QEasingCurve, QParallelAnimationGroup, QObject
+    QTimer, pyqtSignal, Qt, QPoint, QSize, QRectF, QEvent, QRect
 )
-from PyQt6.QtGui import QIcon, QAction, QFont, QTextCursor
-from .config import APPDATA_DIR, EULA_FILE, save_config
+from PyQt6.QtGui import QRegion, QIcon, QAction, QBrush, QColor, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
+from .config import APPDATA_DIR, save_config, _T, get_mac_app_bundle_path, build_clean_subprocess_env
+from .Languages.locales import available_languages, config_code, detect_system_language
 
 if sys.platform.startswith("linux") and os.environ.get("APPIMAGE") and not os.environ.get("ORIGINAL_APPIMAGE"):
     os.environ["ORIGINAL_APPIMAGE"] = os.path.abspath(os.environ["APPIMAGE"])
 
 if sys.platform == "darwin":
-    CW_INFO_FONT_SIZE = "13pt"
-    CW_MONO_FONT_NAME = "Menlo"
-    CW_MONO_FONT_SIZE = 11
     CW_TRANS_FONT_SIZE = "13pt"
     CW_TRANS_WEIGHT = "600"
 elif sys.platform == "win32":
-    CW_INFO_FONT_SIZE = "11pt"
-    CW_MONO_FONT_NAME = "Consolas"
-    CW_MONO_FONT_SIZE = 9
     CW_TRANS_FONT_SIZE = "11pt"
     CW_TRANS_WEIGHT = "600"
 else:
-    CW_INFO_FONT_SIZE = "10pt"
-    CW_MONO_FONT_NAME = "Monospace"
-    CW_MONO_FONT_SIZE = 9
     CW_TRANS_FONT_SIZE = "10pt"
     CW_TRANS_WEIGHT = "500"
 
 
-def is_running_in_terminal():
-    return sys.stdout is not None and hasattr(sys.stdout, "isatty") and sys.stdout.isatty()
+class RoundedProgressBar(QProgressBar):
+    _RE_TRACK = re.compile(r"QProgressBar\s*\{[^}]*background-color\s*:\s*(#[0-9A-Fa-f]{6})", re.S)
+    _RE_CHUNK = re.compile(r"QProgressBar::chunk\s*\{[^}]*background-color\s*:\s*(#[0-9A-Fa-f]{6})", re.S)
 
-
-def _get_mac_app_bundle_path(path):
-    abs_path = os.path.abspath(path)
-    parts = abs_path.split(os.sep)
-    for i, part in enumerate(parts):
-        if part.endswith(".app"):
-            return os.sep.join(parts[:i + 1])
-    return abs_path
-
-
-def _animate_dialog_open(dialog):
-    if sys.platform.startswith("linux"):
-        return
-    try:
-        dialog.setWindowOpacity(0.0)
-        anim = QPropertyAnimation(dialog, b"windowOpacity", dialog)
-        anim.setDuration(140)
-        anim.setStartValue(0.0)
-        anim.setEndValue(1.0)
-        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-        dialog._open_anim = anim
-        anim.start()
-    except Exception:
-        dialog.setWindowOpacity(1.0)
-
-
-class LogStream(QObject):
-    text_written = pyqtSignal(str)
-
-    def __init__(self, original_stream=None):
-        super().__init__()
-        self.original_stream = original_stream
-
-    def write(self, text):
-        if self.original_stream and hasattr(self.original_stream, "write"):
-            try:
-                self.original_stream.write(text)
-            except Exception:
-                pass
-        if text:
-            self.text_written.emit(str(text))
-
-    def flush(self):
-        if self.original_stream and hasattr(self.original_stream, "flush"):
-            try:
-                self.original_stream.flush()
-            except Exception:
-                pass
-
-
-class LogConsoleWindow(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("TriCoreDownloader - Log Console")
-        self.resize(750, 450)
-        self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.WindowTitleHint | Qt.WindowType.WindowCloseButtonHint)
+        self._busy_phase = 0.0
+        self._busy_last_ts = 0.0
+        self._busy_timer = QTimer(self)
+        self._busy_timer.setInterval(33)
+        self._busy_timer.timeout.connect(self._advance_busy)
+        self._css_cache_key = None
+        self._css_colors = (QColor("#32323A"), QColor("#C4A1FF"))
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 16, 16, 16)
-        layout.setSpacing(12)
+    def _advance_busy(self):
+        if not self.isVisible() or not (self.minimum() == 0 and self.maximum() == 0):
+            self._busy_timer.stop()
+            return
+        win = self.window()
+        if win is not None and win.isMinimized():
+            return
+        now = time.perf_counter()
+        dt = 0.033 if self._busy_last_ts <= 0.0 else min(0.1, max(0.001, now - self._busy_last_ts))
+        self._busy_last_ts = now
+        self._busy_phase = (self._busy_phase + 1.125 * dt) % 1.0
+        self.update()
 
-        self.lbl_info = QLabel("Live Log Console (Advanced Mode)")
-        self.lbl_info.setStyleSheet(f"font-weight: bold; font-size: {CW_INFO_FONT_SIZE};")
-        layout.addWidget(self.lbl_info)
+    def _start_busy_timer(self):
+        try:
+            from .app_utils_dialogs import _motion_state, frame_interval
+            low = bool(_motion_state.get("low"))
+            interval = frame_interval(normal=16, low=50)
+        except Exception:
+            low = False
+            interval = 33
+        self._busy_timer.setTimerType(Qt.TimerType.CoarseTimer if low else Qt.TimerType.PreciseTimer)
+        self._busy_timer.setInterval(interval)
+        self._busy_last_ts = time.perf_counter()
+        self._busy_timer.start()
 
-        self.text_edit = QTextEdit()
-        self.text_edit.setReadOnly(True)
-        self.text_edit.document().setMaximumBlockCount(2500)
-        self.text_edit.setFont(QFont(CW_MONO_FONT_NAME, CW_MONO_FONT_SIZE))
-        self.text_edit.setStyleSheet("""
-            QTextEdit {
-                background-color: #1e1e1e;
-                color: #00ff00;
-                border: 1px solid #333;
-                border-radius: 6px;
-                padding: 10px;
-            }
-        """)
-        layout.addWidget(self.text_edit)
+    def setRange(self, minimum, maximum):
+        super().setRange(minimum, maximum)
+        if minimum == 0 and maximum == 0:
+            if not self._busy_timer.isActive():
+                self._start_busy_timer()
+        else:
+            if self._busy_timer.isActive():
+                self._busy_timer.stop()
 
-        btn_layout = QHBoxLayout()
-        self.btn_clear = QPushButton("Clear")
-        self.btn_clear.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_clear.clicked.connect(self.text_edit.clear)
+    def _resolve_colors(self):
+        app = QApplication.instance()
+        app_ss = app.styleSheet() if app is not None else ""
+        win = self.window()
+        win_ss = win.styleSheet() if win is not None and win is not self else ""
+        own_ss = self.styleSheet() or ""
+        key = (own_ss, win_ss, app_ss)
+        if key == self._css_cache_key:
+            return self._css_colors
+        combined = f"{app_ss}\n{win_ss}\n{own_ss}"
+        tracks = self._RE_TRACK.findall(combined)
+        chunks = self._RE_CHUNK.findall(combined)
+        track_col = QColor(tracks[-1]) if tracks else QColor("#32323A")
+        chunk_col = QColor(chunks[-1]) if chunks else QColor("#C4A1FF")
+        self._css_cache_key = key
+        self._css_colors = (track_col, chunk_col)
+        return self._css_colors
 
-        self.btn_close = QPushButton("Hide")
-        self.btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_close.clicked.connect(self.hide)
+    def paintEvent(self, event):
+        rect = QRectF(self.rect())
+        if rect.width() <= 0 or rect.height() <= 0:
+            return
+        track_col, chunk_col = self._resolve_colors()
+        r = rect.height() / 2.0
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        track_path = QPainterPath()
+        track_path.addRoundedRect(rect, r, r)
+        p.fillPath(track_path, track_col)
+        p.setClipPath(track_path)
+        lo, hi = self.minimum(), self.maximum()
+        if lo == 0 and hi == 0:
+            if not self._busy_timer.isActive():
+                self._start_busy_timer()
+            seg_w = max(rect.height() * 2.0, rect.width() * 0.28)
+            x = -seg_w + (rect.width() + seg_w) * self._busy_phase
+            chunk_path = QPainterPath()
+            chunk_path.addRoundedRect(QRectF(x, 0.0, seg_w, rect.height()), r, r)
+            p.fillPath(chunk_path, chunk_col)
+        elif hi > lo:
+            ratio = max(0.0, min(1.0, (self.value() - lo) / float(hi - lo)))
+            if ratio > 0.0:
+                fill_w = max(rect.height() * 0.5, rect.width() * ratio)
+                fill_w = min(rect.width(), fill_w)
+                chunk_path = QPainterPath()
+                chunk_path.addRoundedRect(QRectF(0.0, 0.0, fill_w, rect.height()), r, r)
+                p.fillPath(chunk_path, chunk_col)
+        p.end()
 
-        btn_layout.addStretch()
-        btn_layout.addWidget(self.btn_clear)
-        btn_layout.addWidget(self.btn_close)
-        layout.addLayout(btn_layout)
 
-    def append_log(self, text):
-        self.text_edit.moveCursor(QTextCursor.MoveOperation.End)
-        self.text_edit.insertPlainText(text)
-        self.text_edit.moveCursor(QTextCursor.MoveOperation.End)
+class _BounceOverlay(QWidget):
+    def __init__(self, parent, pixmap, logical_size):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self._pixmap = pixmap
+        self._logical_size = logical_size
+        self._scale = 1.0
+        self._angle = 0.0
+        self._offset_x = 0.0
+        self._offset_y = 0.0
+        self._fill_bg = None
+        self._fill_fg = None
+        self._fill_text = ""
+        self._fill_font = None
+
+    def set_vector_fill(self, bg_color, fg_color, text, font):
+        self._fill_bg = bg_color
+        self._fill_fg = fg_color
+        self._fill_text = text or ""
+        self._fill_font = font
+        self.update()
+
+    def set_frame(self, scale, pixmap=None, logical_size=None, angle=0.0, offset_x=0.0, offset_y=0.0):
+        self._scale = scale
+        self._angle = angle
+        self._offset_x = offset_x
+        self._offset_y = offset_y
+        if pixmap is not None:
+            self._pixmap = pixmap
+        if logical_size is not None:
+            self._logical_size = logical_size
+        self.update()
+
+    def paintEvent(self, event):
+        if self._fill_bg is not None:
+            p = QPainter(self)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+            cx = self.width() * 0.5 + self._offset_x
+            cy = self.height() * 0.5 + self._offset_y
+            w = float(self._logical_size.width())
+            h = float(self._logical_size.height())
+            p.translate(cx, cy)
+            if self._angle:
+                p.rotate(self._angle)
+            if abs(self._scale - 1.0) >= 1e-4:
+                p.scale(self._scale, self._scale)
+            r = QRectF(-w * 0.5, -h * 0.5, w, h)
+            path = QPainterPath()
+            path.addRoundedRect(r, 8.0, 8.0)
+            p.fillPath(path, self._fill_bg)
+            if self._fill_text:
+                if self._fill_font is not None:
+                    p.setFont(self._fill_font)
+                if self._fill_fg is not None:
+                    p.setPen(self._fill_fg)
+                p.drawText(r, Qt.AlignmentFlag.AlignCenter, self._fill_text)
+            p.end()
+            return
+        if self._pixmap is None or self._pixmap.isNull():
+            return
+        try:
+            from .app_utils_dialogs import _motion_state
+            low = bool(_motion_state.get("low"))
+        except Exception:
+            low = False
+        p = QPainter(self)
+        if not low:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        elif abs(self._angle) >= 0.01:
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        cx = self.width() * 0.5 + self._offset_x
+        cy = self.height() * 0.5 + self._offset_y
+        w = self._logical_size.width()
+        h = self._logical_size.height()
+        if not self._angle and abs(self._scale - 1.0) < 1e-4:
+            p.drawPixmap(int(round(cx - w * 0.5)), int(round(cy - h * 0.5)), self._pixmap)
+        else:
+            p.translate(cx, cy)
+            if self._angle:
+                p.rotate(self._angle)
+            p.scale(self._scale, self._scale)
+            p.drawPixmap(int(round(-w * 0.5)), int(round(-h * 0.5)), self._pixmap)
+        p.end()
+
+
+class BouncePushButton(QPushButton):
+    _last_clicked_ref = None
+    _last_clicked_ts = 0.0
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._scale = 1.0
+        self._overlay = None
+        self._suppress_paint = False
+        self._snap_key = None
+        self._snap_pm = None
+        self._busy_motion = False
+        self._busy_t0 = 0.0
+        self._busy_paused = False
+        self._waiting_state = False
+        self._tween_active = False
+        self._hop_restore_text = None
+        self._rainbow_bg = None
+        self._rainbow_fg = None
+        self._busy_timer = QTimer(self)
+        self._busy_timer.setInterval(16)
+        self._busy_timer.timeout.connect(self._tick_busy_motion)
+
+    def _capture_pixmap(self):
+        w, h = self.width(), self.height()
+        if w <= 0 or h <= 0:
+            return None
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        pm = QPixmap(max(1, int(round(w * dpr))), max(1, int(round(h * dpr))))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.GlobalColor.transparent)
+        prev = self._suppress_paint
+        self._suppress_paint = False
+        try:
+            self.render(pm, flags=QWidget.RenderFlag.DrawChildren)
+        finally:
+            self._suppress_paint = prev
+        return pm
+
+    def _is_rainbow_animation_eligible(self):
+        return (
+            self.objectName() == "btnDownload"
+            and self.isEnabled()
+            and not self._waiting_state
+            and not self._busy_motion
+        )
+
+    def _resolve_rainbow_colors(self):
+        if not self._is_rainbow_animation_eligible():
+            return None, None
+        if self._rainbow_bg and self._rainbow_fg:
+            return self._rainbow_bg, self._rainbow_fg
+        win = self.window()
+        if win is not None and hasattr(win, "config"):
+            cfg = win.config
+            if cfg.get("rainbow_mode", False):
+                targets = cfg.get("rainbow_targets", {})
+                if targets.get("buttons", True):
+                    hx = getattr(win, "last_rainbow_hex", None)
+                    if hx:
+                        is_dark = bool(win.get_effective_is_dark()) if hasattr(win, "get_effective_is_dark") else True
+                        fg = "#2B2B30" if is_dark else "#FFFFFF"
+                        return hx, fg
+        return None, None
+
+    def set_rainbow_colors(self, bg_hex, fg_hex):
+        self._rainbow_bg = bg_hex
+        self._rainbow_fg = fg_hex
+        ov = self._overlay
+        if ov is not None:
+            if bg_hex and fg_hex and self._is_rainbow_animation_eligible():
+                ov.set_vector_fill(QColor(bg_hex), QColor(fg_hex), self.text(), self.font())
+                return True
+            ov.set_vector_fill(None, None, "", None)
+        return False
+
+    def _ensure_overlay(self):
+        parent = self.parentWidget()
+        if parent is None:
+            return None
+        rb_bg, rb_fg = self._resolve_rainbow_colors()
+        if not (rb_bg and rb_fg):
+            key = (self.text(), self.objectName(), self.width(), self.height(), self.isDown(), self.isEnabled())
+            if self._snap_pm is None or self._snap_key != key:
+                self._snap_pm = self._capture_pixmap()
+                self._snap_key = key
+            if self._snap_pm is None:
+                return None
+        pad_x, pad_y = 18, 22
+        rect = self.geometry().adjusted(-pad_x, -pad_y, pad_x, pad_y)
+        created = False
+        if self._overlay is None or self._overlay.parentWidget() is not parent:
+            old_ov = self._overlay
+            if old_ov is not None:
+                try:
+                    old_ov.hide()
+                    old_ov.deleteLater()
+                except RuntimeError:
+                    pass
+            self._overlay = _BounceOverlay(parent, self._snap_pm, self.size())
+            created = True
+        if rb_bg and rb_fg:
+            self._overlay.set_vector_fill(QColor(rb_bg), QColor(rb_fg), self.text(), self.font())
+        elif self._overlay._fill_bg is not None:
+            self._overlay.set_vector_fill(None, None, "", None)
+        if created or self._overlay.geometry() != rect:
+            self._overlay.setGeometry(rect)
+        if created or not self._overlay.isVisible():
+            self._overlay.raise_()
+            self._overlay.show()
+        return self._overlay
+
+    def _clear_overlay(self):
+        ov = self._overlay
+        self._overlay = None
+        self._snap_pm = None
+        self._snap_key = None
+        self._suppress_paint = False
+        self._scale = 1.0
+        if ov is not None:
+            try:
+                ov.hide()
+                ov.deleteLater()
+            except RuntimeError:
+                pass
+        try:
+            rb_bg, rb_fg = self._resolve_rainbow_colors()
+            if rb_bg and rb_fg:
+                css = f"QPushButton {{ background-color: {rb_bg}; color: {rb_fg}; border: none; border-radius: 8px; }}"
+                if self.styleSheet() != css:
+                    self.setStyleSheet(css)
+            self.update()
+        except RuntimeError:
+            pass
+
+    def _apply_scale(self, scale, angle=0.0, offset_x=0.0, offset_y=0.0):
+        self._scale = scale
+        ov = self._ensure_overlay()
+        if ov is None:
+            return
+        if not self._suppress_paint:
+            self._suppress_paint = True
+            self.update()
+        ov.set_frame(scale, self._snap_pm, self.size(), angle=angle, offset_x=offset_x, offset_y=offset_y)
+
+    def _restore_hop_text(self):
+        restore = self._hop_restore_text
+        if restore is not None:
+            self._hop_restore_text = None
+            try:
+                self.setText(restore)
+            except RuntimeError:
+                pass
+
+    def _start_busy_timer(self):
+        try:
+            from .app_utils_dialogs import _motion_state, frame_interval
+            if _motion_state.get("instant"):
+                return
+            low = bool(_motion_state.get("low"))
+            interval = frame_interval(normal=16, low=50)
+        except Exception:
+            low = False
+            interval = 33
+        self._busy_timer.setTimerType(Qt.TimerType.CoarseTimer if low else Qt.TimerType.PreciseTimer)
+        self._busy_timer.setInterval(interval)
+        self._busy_t0 = time.perf_counter()
+        self._last_low_y = None
+        if not self._busy_timer.isActive():
+            self._busy_timer.start()
+
+    def _finish_tween(self):
+        self._tween_active = False
+        self._restore_hop_text()
+        allow_busy = False
+        if self._busy_motion and not self._waiting_state and self.isVisible():
+            try:
+                from .app_utils_dialogs import _motion_state
+                allow_busy = not _motion_state.get("instant")
+            except Exception:
+                allow_busy = True
+        if allow_busy:
+            self._start_busy_timer()
+        else:
+            if self._busy_timer.isActive():
+                self._busy_timer.stop()
+            self._clear_overlay()
+
+    def set_waiting_state(self, waiting, text=None):
+        waiting = bool(waiting)
+        self._waiting_state = waiting
+        if waiting:
+            if self._busy_timer.isActive():
+                self._busy_timer.stop()
+            try:
+                from .app_utils_dialogs import cancel_tween
+                cancel_tween(self, "bounce_3d")
+            except Exception:
+                pass
+            self._tween_active = False
+            self._hop_restore_text = None
+            self._clear_overlay()
+            if text is not None:
+                self.setText(text)
+        else:
+            if text is not None:
+                self.setText(text)
+            if self._busy_motion and self.isVisible() and not self._tween_active:
+                self._snap_key = None
+                self._start_busy_timer()
+
+    def set_busy_motion(self, active):
+        active = bool(active)
+        self._busy_motion = active
+        if active:
+            if self._waiting_state:
+                return
+            try:
+                from .app_utils_dialogs import _motion_state
+                if _motion_state.get("instant"):
+                    return
+            except Exception:
+                pass
+            self._snap_key = None
+            if self.isVisible() and not self._tween_active:
+                self._start_busy_timer()
+        else:
+            if self._busy_timer.isActive():
+                self._busy_timer.stop()
+            if not self._tween_active:
+                self._clear_overlay()
+
+    def _tick_busy_motion(self):
+        low = False
+        try:
+            from .app_utils_dialogs import _motion_state
+            if _motion_state.get("instant"):
+                if self._busy_timer.isActive():
+                    self._busy_timer.stop()
+                if not self._tween_active:
+                    self._clear_overlay()
+                return
+            low = bool(_motion_state.get("low"))
+        except Exception:
+            pass
+        if not self._busy_motion or self._waiting_state or not self.isVisible():
+            if self._busy_timer.isActive():
+                self._busy_timer.stop()
+            if not self._tween_active:
+                self._clear_overlay()
+            return
+        if self._tween_active:
+            return
+        win = self.window()
+        if (win is not None and win.isMinimized()) or QApplication.activeModalWidget() is not None:
+            if not self._busy_paused:
+                self._busy_paused = True
+                self._clear_overlay()
+            return
+        if self._busy_paused:
+            self._busy_paused = False
+            self._busy_t0 = time.perf_counter()
+            self._last_low_y = None
+        import math
+        elapsed = max(0.0, time.perf_counter() - self._busy_t0)
+        ramp = min(1.0, elapsed / 0.5)
+        phase = elapsed * (2.0 * math.pi / 3.6)
+        wave = math.sin(phase) * ramp
+        if low:
+            oy = float(round(-2.0 * wave))
+            if getattr(self, "_last_low_y", None) == oy and self._overlay is not None:
+                return
+            self._last_low_y = oy
+            self._apply_scale(1.0, offset_y=oy)
+        else:
+            self._apply_scale(1.0 + 0.005 * wave, offset_y=-1.5 * wave)
+
+    def play_success_hop(self, temp_text=None, restore_text=None):
+        if self._waiting_state:
+            return
+        try:
+            import math
+            from .app_utils_dialogs import run_tween, cancel_tween, _motion_state
+            if _motion_state.get("instant") or not self.isVisible():
+                self._restore_hop_text()
+                self._clear_overlay()
+                return
+            cancel_tween(self, "bounce_3d")
+            self._tween_active = True
+            if temp_text:
+                if self._hop_restore_text is None:
+                    self._hop_restore_text = restore_text if restore_text is not None else self.text()
+                elif restore_text is not None:
+                    self._hop_restore_text = restore_text
+                self.setText(temp_text)
+            self._snap_key = None
+
+            def _step(t):
+                if t < 0.09:
+                    u = t / 0.09
+                    s = math.sin(u * math.pi)
+                    self._apply_scale(1.0 - 0.04 * s, offset_y=2.0 * s)
+                elif t < 0.38:
+                    u = (t - 0.09) / 0.29
+                    s = math.sin(u * math.pi)
+                    tilt = math.sin(u * math.pi * 2.0) * 1.8
+                    self._apply_scale(1.0 + 0.045 * s, angle=tilt, offset_y=-10.5 * s)
+                elif t < 0.56:
+                    u = (t - 0.38) / 0.18
+                    s = math.sin(u * math.pi)
+                    self._apply_scale(1.0 + 0.02 * s, offset_y=-4.5 * s)
+                else:
+                    self._apply_scale(1.0, angle=0.0, offset_y=0.0)
+
+            run_tween(
+                self,
+                "bounce_3d",
+                1350,
+                lambda t: t,
+                _step,
+                on_done=self._finish_tween,
+                widget=self,
+                respect_low_cap=False,
+            )
+        except Exception:
+            self._tween_active = False
+            self._restore_hop_text()
+            self._clear_overlay()
+
+    def play_error_shake(self, temp_text=None, restore_text=None):
+        if self._waiting_state:
+            return
+        try:
+            import math
+            from .app_utils_dialogs import run_tween, cancel_tween, _motion_state
+            if _motion_state.get("instant") or not self.isVisible():
+                self._restore_hop_text()
+                self._clear_overlay()
+                return
+            cancel_tween(self, "bounce_3d")
+            self._tween_active = True
+            if temp_text:
+                if self._hop_restore_text is None:
+                    self._hop_restore_text = restore_text if restore_text is not None else self.text()
+                elif restore_text is not None:
+                    self._hop_restore_text = restore_text
+                self.setText(temp_text)
+            self._snap_key = None
+
+            def _step(t):
+                if temp_text:
+                    if t < 0.48:
+                        u = t / 0.48
+                        wave = math.sin(u * math.pi * 4.0) * math.exp(-3.2 * u)
+                        self._apply_scale(1.0, angle=wave * 3.6, offset_x=wave * 5.0)
+                    else:
+                        self._apply_scale(1.0, angle=0.0, offset_x=0.0)
+                else:
+                    wave = math.sin(t * math.pi * 4.0) * math.exp(-3.2 * t)
+                    self._apply_scale(1.0, angle=wave * 3.6, offset_x=wave * 5.0)
+
+            run_tween(
+                self,
+                "bounce_3d",
+                1150 if temp_text else 420,
+                lambda t: t,
+                _step,
+                on_done=self._finish_tween,
+                widget=self,
+                respect_low_cap=False,
+            )
+        except Exception:
+            self._tween_active = False
+            self._restore_hop_text()
+            self._clear_overlay()
+
+    def paintEvent(self, event):
+        if self._suppress_paint:
+            return
+        super().paintEvent(event)
+
+    def mousePressEvent(self, event):
+        super().mousePressEvent(event)
+        if event.button() == Qt.MouseButton.LeftButton and self.isEnabled() and not self._waiting_state:
+            try:
+                from .app_utils_dialogs import run_tween, cancel_tween, _ease_out_cubic, _motion_state
+                if _motion_state.get("instant"):
+                    return
+                cancel_tween(self, "bounce_3d")
+                self._tween_active = True
+                start_s = self._scale
+                target_s = 0.91
+                self._snap_key = None
+                run_tween(
+                    self,
+                    "bounce_3d",
+                    85,
+                    _ease_out_cubic,
+                    lambda t, s0=start_s, s1=target_s: self._apply_scale(s0 + (s1 - s0) * t),
+                    widget=self,
+                )
+            except Exception:
+                self._tween_active = False
+                self._clear_overlay()
+
+    def mouseReleaseEvent(self, event):
+        import weakref
+        was_left = event.button() == Qt.MouseButton.LeftButton
+        if was_left and self.isEnabled() and not self._waiting_state:
+            BouncePushButton._last_clicked_ref = weakref.ref(self)
+            BouncePushButton._last_clicked_ts = time.monotonic()
+            try:
+                import math
+                from .app_utils_dialogs import run_tween, cancel_tween, _motion_state
+                if _motion_state.get("instant"):
+                    self._tween_active = False
+                    self._clear_overlay()
+                else:
+                    cancel_tween(self, "bounce_3d")
+                    self._tween_active = True
+                    start_s = self._scale
+                    self._snap_key = None
+                    low = bool(_motion_state.get("low"))
+                    fast_tap = start_s > 0.955
+
+                    def _step(t):
+                        if low:
+                            s = start_s + (1.0 - start_s) * (1.0 - (1.0 - t) ** 3)
+                        elif fast_tap:
+                            if t < 0.24:
+                                u = t / 0.24
+                                s = start_s + (0.905 - start_s) * (1.0 - (1.0 - u) ** 2)
+                            else:
+                                u = (t - 0.24) / 0.76
+                                s = 1.0 + (-0.095) * math.exp(-3.4 * u) * math.cos(u * math.pi * 2.5)
+                        else:
+                            amp = min(start_s - 1.0, -0.075)
+                            s = 1.0 + amp * math.exp(-3.4 * t) * math.cos(t * math.pi * 2.5)
+                        self._apply_scale(s)
+
+                    run_tween(
+                        self,
+                        "bounce_3d",
+                        120 if low else (320 if fast_tap else 280),
+                        lambda t: t,
+                        _step,
+                        on_done=self._finish_tween,
+                        widget=self,
+                    )
+            except Exception:
+                self._tween_active = False
+                self._clear_overlay()
+        super().mouseReleaseEvent(event)
 
     def showEvent(self, event):
         super().showEvent(event)
-        _animate_dialog_open(self)
-        QTimer.singleShot(50, self._force_foreground)
+        if self._busy_motion and not self._waiting_state and not self._tween_active and not self._busy_timer.isActive():
+            self._start_busy_timer()
 
-    def _force_foreground(self):
-        self.raise_()
-        self.activateWindow()
+    def hideEvent(self, event):
+        if self._busy_timer.isActive():
+            self._busy_timer.stop()
+        try:
+            from .app_utils_dialogs import cancel_tween
+            cancel_tween(self, "bounce_3d")
+        except Exception:
+            pass
+        self._tween_active = False
+        self._restore_hop_text()
+        self._clear_overlay()
+        super().hideEvent(event)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.EnabledChange:
+            self.setCursor(Qt.CursorShape.PointingHandCursor if self.isEnabled() else Qt.CursorShape.ArrowCursor)
+
+
+class _FlightOverlay(QWidget):
+    def __init__(self, parent, pix, start, end, size):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
+        self.setStyleSheet("background: transparent;")
+        self._pix = pix
+        self._point = start
+        self.setGeometry(QRect(start, size).united(QRect(end, size)))
+
+    def set_position(self, point):
+        if point != self._point:
+            self._point = point
+            self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.drawPixmap(self._point - self.pos(), self._pix)
+        painter.end()
 
 
 class CustomConsoleSelector(QPushButton):
@@ -165,13 +730,15 @@ class CustomConsoleSelector(QPushButton):
 
         self.menu = QMenu(self)
         self.menu.setObjectName("ConsoleCustomMenu")
+        self.menu.setCursor(Qt.CursorShape.ArrowCursor)
 
         self.items = []
         self._current_index = 0
         self._signals_blocked = False
-        self._active_anim_group = None
-        self._menu_open_anim = None
         self._centered = False
+        self.commit_early = False
+        self._menu_open = False
+        self._last_menu_close_ts = 0.0
 
         self.clicked.connect(self._show_menu)
 
@@ -186,15 +753,14 @@ class CustomConsoleSelector(QPushButton):
             prefix = "" if (self._centered and (not item['icon'] or item['icon'].isNull())) else " "
             self.setText(prefix + item['text'])
 
-    def isCentered(self) -> bool:
-        return self._centered
-
     def blockSignals(self, b):
         self._signals_blocked = b
         return super().blockSignals(b)
 
-    def setSizeAdjustPolicy(self, *args, **kwargs):
-        pass
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.EnabledChange:
+            self.setCursor(Qt.CursorShape.PointingHandCursor if self.isEnabled() else Qt.CursorShape.ArrowCursor)
 
     def _update_minimum_width(self):
         if not self.items:
@@ -211,7 +777,7 @@ class CustomConsoleSelector(QPushButton):
             if 0 < max_allowed < 16777215:
                 self.setMinimumWidth(min(max_w, max_allowed))
             else:
-                self.setMinimumWidth(min(max_w, 260))
+                self.setMinimumWidth(min(max_w, 360))
 
     def addItem(self, icon_or_text, text_or_data=None, user_data=None, userData=None):
         if userData is not None and user_data is None:
@@ -342,7 +908,11 @@ class CustomConsoleSelector(QPushButton):
             self.items[index]['icon'] = icon
             self.items[index]['action'].setIcon(icon)
             self.items[index]['action'].setIconVisibleInMenu(True)
-            if self._current_index == index:
+            if (
+                self._current_index == index
+                and getattr(self, "_transition_card", None) is None
+                and getattr(self, "_transition_out_card", None) is None
+            ):
                 self.setIcon(icon)
             self._update_minimum_width()
 
@@ -350,7 +920,11 @@ class CustomConsoleSelector(QPushButton):
         if 0 <= index < len(self.items):
             self.items[index]['text'] = text
             self.items[index]['action'].setText(text)
-            if self._current_index == index:
+            if (
+                self._current_index == index
+                and getattr(self, "_transition_card", None) is None
+                and getattr(self, "_transition_out_card", None) is None
+            ):
                 item = self.items[index]
                 prefix = "" if (self._centered and (not item['icon'] or item['icon'].isNull())) else " "
                 self.setText(prefix + text)
@@ -358,124 +932,207 @@ class CustomConsoleSelector(QPushButton):
 
     def _animate_menu_popup(self, menu_widget, target_pos):
         try:
-            if self._menu_open_anim:
-                self._menu_open_anim.stop()
-                self._menu_open_anim = None
-
+            is_linux = sys.platform.startswith("linux")
+            if is_linux:
+                is_wayland = QApplication.platformName().lower().startswith("wayland")
+                if not is_wayland:
+                    menu_widget.move(target_pos)
+                return
+            from .app_utils_dialogs import run_tween, cancel_tween, _ease_out_cubic
+            cancel_tween(menu_widget, "menu_popup")
             start_pos = QPoint(target_pos.x(), target_pos.y() - 8)
             menu_widget.move(start_pos)
+            sx, sy = start_pos.x(), start_pos.y()
+            dx, dy = target_pos.x() - sx, target_pos.y() - sy
+            menu_widget.setWindowOpacity(0.0)
 
-            group = QParallelAnimationGroup(self)
+            def _step(v):
+                clamped = max(0.0, min(1.0, v))
+                menu_widget.move(int(round(sx + dx * v)), int(round(sy + dy * v)))
+                menu_widget.setWindowOpacity(clamped)
 
-            anim_pos = QPropertyAnimation(menu_widget, b"pos", group)
-            anim_pos.setDuration(120)
-            anim_pos.setStartValue(start_pos)
-            anim_pos.setEndValue(target_pos)
-            anim_pos.setEasingCurve(QEasingCurve.Type.OutCubic)
-            group.addAnimation(anim_pos)
-
-            if not sys.platform.startswith("linux"):
-                menu_widget.setWindowOpacity(0.0)
-                anim_op = QPropertyAnimation(menu_widget, b"windowOpacity", group)
-                anim_op.setDuration(120)
-                anim_op.setStartValue(0.0)
-                anim_op.setEndValue(1.0)
-                anim_op.setEasingCurve(QEasingCurve.Type.OutCubic)
-                group.addAnimation(anim_op)
-
-            self._menu_open_anim = group
-            group.start()
+            run_tween(menu_widget, "menu_popup", 140, _ease_out_cubic, _step, widget=self)
         except Exception:
             try:
-                menu_widget.move(target_pos)
-                menu_widget.setWindowOpacity(1.0)
+                if not (sys.platform.startswith("linux") and QApplication.platformName().lower().startswith("wayland")):
+                    menu_widget.move(target_pos)
+                if not sys.platform.startswith("linux"):
+                    menu_widget.setWindowOpacity(1.0)
             except Exception:
                 pass
 
-    def _play_transition_animation(self, new_index, action=None, on_finished=None, global_start=None):
+    def _play_transition_animation(self, new_index, on_finished=None, global_start=None, old_text=None, old_icon=None):
         try:
             top_win = self.window()
-            if not top_win or not self.isVisible():
+            if not top_win or not self.isVisible() or global_start is None:
                 if on_finished:
                     on_finished()
                 return
 
-            if hasattr(self, "_active_anim_group") and self._active_anim_group:
-                self._active_anim_group.stop()
-                self._active_anim_group = None
-
-            if global_start is None and action is not None:
-                action_rect = self.menu.actionGeometry(action)
-                global_start = self.menu.mapToGlobal(action_rect.topLeft())
-
-            if global_start is None:
-                if on_finished:
-                    on_finished()
-                return
+            self._discard_transition(flush=False)
 
             start_pt = top_win.mapFromGlobal(global_start)
-            end_pt = top_win.mapFromGlobal(self.mapToGlobal(QPoint(0, 0)))
+            end_pt = self.mapTo(top_win, QPoint(0, 0))
 
             new_item = self.items[new_index]
+            if old_text is None:
+                old_text = self.text()
+            if old_icon is None:
+                old_icon = self.icon()
 
-            anim_card = QWidget(top_win)
-            anim_card.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-            anim_card.setObjectName("ConsoleSelector")
-            anim_card.setStyleSheet(self.styleSheet())
+            self._transition_text = old_text
+            self._transition_icon = old_icon
+            self._freeze_size()
+            self.setText("")
+            self.setIcon(QIcon())
 
-            lay = QHBoxLayout(anim_card)
-            lay.setContentsMargins(16, 0, 16, 0)
-            lay.setSpacing(8)
+            from .app_utils_dialogs import run_tween, _ease_out_cubic, _ease_in_out_quad
 
-            if self._centered:
-                lay.addStretch()
+            base_ss = self.styleSheet()
+            card_ss = (
+                f"{base_ss}\nQPushButton#ConsoleSelector {{ background-color: transparent; border-color: transparent; }}"
+            )
+            w, h = self.width(), self.height()
+            start_out = None
 
-            if new_item['icon'] and not new_item['icon'].isNull():
-                lbl_icon = QLabel()
-                lbl_icon.setPixmap(new_item['icon'].pixmap(QSize(24, 24)))
-                lay.addWidget(lbl_icon)
+            if old_text or (old_icon and not old_icon.isNull()):
+                out_card = QPushButton(self)
+                out_card.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+                out_card.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                out_card.setObjectName(self.objectName())
+                out_card.setFont(self.font())
+                out_card.setIconSize(self.iconSize())
+                out_card.setStyleSheet(card_ss)
+                out_card.setText(old_text)
+                if old_icon and not old_icon.isNull():
+                    out_card.setIcon(old_icon)
+                out_card.setGeometry(0, 0, w, h)
+                out_effect = QGraphicsOpacityEffect(out_card)
+                out_effect.setOpacity(1.0)
+                out_card.setGraphicsEffect(out_effect)
+                out_card.show()
+                self._transition_out_card = out_card
 
-            lbl_text = QLabel(new_item['text'])
-            lbl_text.setStyleSheet(f"font-size: {CW_TRANS_FONT_SIZE}; font-weight: {CW_TRANS_WEIGHT};")
-            if self._centered:
-                lbl_text.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            lay.addWidget(lbl_text)
-            lay.addStretch()
+                def _step_out(v):
+                    out_effect.setOpacity(max(0.0, 1.0 - v))
+                    out_card.move(0, int(round(-6.0 * v)))
 
-            anim_card.setGeometry(start_pt.x(), start_pt.y(), self.width(), self.height())
+                def _done_out():
+                    if getattr(self, "_transition_out_card", None) is out_card:
+                        self._transition_out_card = None
+                    out_card.hide()
+                    out_card.deleteLater()
+
+                def start_out():
+                    run_tween(self, "selector_out", 200, _ease_in_out_quad, _step_out, on_done=_done_out, widget=self, respect_low_cap=False)
+
+            has_icon = bool(new_item['icon'] and not new_item['icon'].isNull())
+            lead = "" if (self._centered and not has_icon) else " "
+            source = QPushButton(self)
+            source.setObjectName(self.objectName())
+            source.setFont(self.font())
+            source.setIconSize(self.iconSize())
+            source.setStyleSheet(card_ss)
+            source.setText(lead + new_item['text'])
+            if has_icon:
+                source.setIcon(new_item['icon'])
+            source.resize(w, h)
+            source.ensurePolished()
+            dpr = self.devicePixelRatioF()
+            pix = QPixmap(int(round(w * dpr)), int(round(h * dpr)))
+            pix.setDevicePixelRatio(dpr)
+            pix.fill(Qt.GlobalColor.transparent)
+            source.render(pix, QPoint(), QRegion(), QWidget.RenderFlag.DrawChildren)
+            source.setParent(None)
+            source.deleteLater()
+
+            anim_card = _FlightOverlay(top_win, pix, start_pt, end_pt, QSize(w, h))
+            self._transition_card = anim_card
+            if self.commit_early:
+                self._flush_pending_emit()
             anim_card.show()
+            anim_card.raise_()
+            if start_out is not None:
+                start_out()
 
-            opacity = QGraphicsOpacityEffect(anim_card)
-            anim_card.setGraphicsEffect(opacity)
+            sx, sy = start_pt.x(), start_pt.y()
+            dx, dy = end_pt.x() - sx, end_pt.y() - sy
+            duration = int(min(380, 240 + math.hypot(dx, dy) * 0.45))
 
-            anim_pos = QPropertyAnimation(anim_card, b"pos", self)
-            anim_pos.setDuration(155)
-            anim_pos.setStartValue(start_pt)
-            anim_pos.setEndValue(end_pt)
-            anim_pos.setEasingCurve(QEasingCurve.Type.OutCubic)
-
-            anim_fade = QPropertyAnimation(opacity, b"opacity", self)
-            anim_fade.setDuration(155)
-            anim_fade.setStartValue(0.25)
-            anim_fade.setEndValue(1.0)
-            anim_fade.setEasingCurve(QEasingCurve.Type.OutCubic)
-
-            anim_group = QParallelAnimationGroup(self)
-            anim_group.addAnimation(anim_pos)
-            anim_group.addAnimation(anim_fade)
-            self._active_anim_group = anim_group
+            def _move_card(v):
+                anim_card.set_position(QPoint(int(round(sx + dx * v)), int(round(sy + dy * v))))
 
             def cleanup():
-                self._active_anim_group = None
-                anim_card.deleteLater()
+                self._unfreeze_size()
+                self._transition_text = None
+                self._transition_icon = None
                 if on_finished:
                     on_finished()
+                self._restore_after_transition()
 
-            anim_group.finished.connect(cleanup)
-            anim_group.start()
+            run_tween(
+                self,
+                "selector_card",
+                duration,
+                _ease_in_out_quad,
+                _move_card,
+                on_done=cleanup,
+                widget=self,
+                respect_low_cap=False,
+            )
         except Exception:
+            self._restore_after_transition()
             if on_finished:
                 on_finished()
+
+    def _flush_pending_emit(self):
+        idx = getattr(self, "_pending_emit_idx", None)
+        self._pending_emit_idx = None
+        if idx is not None:
+            self.currentIndexChanged.emit(idx)
+
+    def _freeze_size(self):
+        if getattr(self, "_frozen_limits", None) is not None:
+            return
+        self._frozen_limits = (self.minimumSize(), self.maximumSize())
+        size = self.size()
+        self.setFixedSize(size)
+
+    def _unfreeze_size(self):
+        limits = getattr(self, "_frozen_limits", None)
+        if limits is None:
+            return
+        self._frozen_limits = None
+        self.setMinimumSize(limits[0])
+        self.setMaximumSize(limits[1])
+
+    def _discard_transition(self, flush=True):
+        from .app_utils_dialogs import cancel_tween
+        cancel_tween(self, "selector_card")
+        cancel_tween(self, "selector_out")
+        self._restore_after_transition()
+        if flush:
+            self._flush_pending_emit()
+
+    def _restore_after_transition(self):
+        self._unfreeze_size()
+        out_card = getattr(self, "_transition_out_card", None)
+        if out_card is not None:
+            self._transition_out_card = None
+            out_card.hide()
+            out_card.deleteLater()
+        card = getattr(self, "_transition_card", None)
+        if card is not None:
+            self._transition_card = None
+            card.hide()
+            card.deleteLater()
+            text = getattr(self, "_transition_text", None)
+            if text is not None and not self.text():
+                self.setText(text)
+                icon = getattr(self, "_transition_icon", None)
+                if icon is not None:
+                    self.setIcon(icon)
+        self._transition_text = None
 
     def _resolve_menu_theme_colors(self):
         top_win = self.window()
@@ -535,7 +1192,7 @@ class CustomConsoleSelector(QPushButton):
         )
         popup_menu.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
 
-        menu_width = max(self.width(), 200)
+        menu_width = max(self.width(), 120)
         popup_menu.setStyleSheet(f"""
             QMenu#ConsoleCustomMenu {{
                 background-color: {colors['bg']};
@@ -589,8 +1246,8 @@ class CustomConsoleSelector(QPushButton):
                 background-color: transparent;
                 color: {colors['text']};
                 border: 1px solid transparent;
-                border-radius: 6px;
-                padding: 8px 14px;
+                border-radius: 8px;
+                padding: 8px 16px;
                 text-align: {align_css};
                 font-size: {CW_TRANS_FONT_SIZE};
                 font-weight: 500;
@@ -607,8 +1264,8 @@ class CustomConsoleSelector(QPushButton):
                 background-color: {colors['hover_bg']};
                 color: {colors['hover_text']};
                 border: 1px solid {colors['active_border']};
-                border-radius: 6px;
-                padding: 8px 14px;
+                border-radius: 8px;
+                padding: 8px 16px;
                 text-align: {align_css};
                 font-size: {CW_TRANS_FONT_SIZE};
                 font-weight: {CW_TRANS_WEIGHT};
@@ -636,7 +1293,9 @@ class CustomConsoleSelector(QPushButton):
 
             def on_item_clicked(checked=False, idx=i, b=btn):
                 chosen["idx"] = idx
-                chosen["global_pt"] = b.mapToGlobal(QPoint(0, 0))
+                dx = (b.width() - self.width()) // 2 if self._centered else 0
+                dy = (b.height() - self.height()) // 2
+                chosen["global_pt"] = b.mapToGlobal(QPoint(dx, dy))
                 popup_menu.close()
 
             btn.clicked.connect(on_item_clicked)
@@ -667,36 +1326,71 @@ class CustomConsoleSelector(QPushButton):
                 start_val = max(0, target_val - 40) if target_val > 0 else 0
                 vbar.setValue(start_val)
                 if start_val != target_val:
-                    scroll_anim = QPropertyAnimation(vbar, b"value", popup_menu)
-                    scroll_anim.setDuration(150)
-                    scroll_anim.setStartValue(start_val)
-                    scroll_anim.setEndValue(target_val)
-                    scroll_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-                    popup_menu._scroll_anim = scroll_anim
-                    scroll_anim.start()
+                    from .app_utils_dialogs import run_tween, _ease_out_cubic
+                    delta_s = target_val - start_val
+                    run_tween(
+                        popup_menu,
+                        "popup_scroll",
+                        160,
+                        _ease_out_cubic,
+                        lambda v, s=start_val, d=delta_s: vbar.setValue(int(round(s + d * v))),
+                        widget=popup_menu,
+                    )
 
-        QTimer.singleShot(0, on_popup_shown)
-        popup_menu.exec(pos)
+        self._menu_open = True
+        self.setDown(False)
+        try:
+            QTimer.singleShot(0, on_popup_shown)
+            popup_menu.exec(pos)
+        finally:
+            self._menu_open = False
+            self._last_menu_close_ts = time.monotonic()
+            self.setDown(False)
+            popup_menu.deleteLater()
+            try:
+                from .app_utils_dialogs import refresh_cursor_at_mouse
+                QTimer.singleShot(0, refresh_cursor_at_mouse)
+            except Exception:
+                pass
 
         sel_idx = chosen["idx"]
         if sel_idx is not None and 0 <= sel_idx < len(self.items):
             if self._current_index != sel_idx:
+                prev_text = self.text()
+                prev_icon = self.icon()
+
+                def _commit_visual():
+                    if not (0 <= sel_idx < len(self.items)):
+                        return
+                    cur_item = self.items[sel_idx]
+                    prefix = "" if (self._centered and (not cur_item['icon'] or cur_item['icon'].isNull())) else " "
+                    self.setText(prefix + cur_item['text'])
+                    self.setIcon(cur_item['icon'] if (cur_item['icon'] and not cur_item['icon'].isNull()) else QIcon())
+                    self._update_minimum_width()
+                    self._flush_pending_emit()
+
+                self._discard_transition()
+                self._current_index = sel_idx
+                self._pending_emit_idx = None if self._signals_blocked else sel_idx
                 self._play_transition_animation(
                     sel_idx,
-                    action=None,
-                    on_finished=lambda: self.setCurrentIndex(sel_idx),
+                    on_finished=_commit_visual,
                     global_start=chosen["global_pt"],
+                    old_text=prev_text,
+                    old_icon=prev_icon,
                 )
 
     def _show_menu(self):
         if not self.isEnabled() or not self.items:
             return
+        if self._menu_open or (time.monotonic() - self._last_menu_close_ts) < 0.25:
+            return
         self._show_scrollable_menu()
 
 
 def launch_updater(parent_window=None, tr_func=None):
-    if tr_func is None and parent_window is not None and hasattr(parent_window, "T"):
-        tr_func = parent_window.T
+    if not callable(tr_func):
+        tr_func = getattr(parent_window, "T", None) or (lambda key: _T(key, detect_system_language()))
 
     if parent_window:
         if getattr(parent_window, "worker", None) is not None and parent_window.worker.isRunning():
@@ -704,10 +1398,9 @@ def launch_updater(parent_window=None, tr_func=None):
             if hasattr(parent_window, "get_app_icon"):
                 block_box.setWindowIcon(parent_window.get_app_icon())
             block_box.setIcon(QMessageBox.Icon.Information)
-            block_title = tr_func("close_blocked_title") if callable(tr_func) else "Closing Blocked"
-            block_msg = tr_func("close_blocked_msg") if callable(tr_func) else "An operation is currently running."
-            block_box.setWindowTitle(block_title)
-            block_box.setText(block_msg)
+            block_box.setWindowTitle(tr_func("close_blocked_title"))
+            block_box.setText(tr_func("close_blocked_msg"))
+            block_box.addButton(tr_func("btn_ok"), QMessageBox.ButtonRole.AcceptRole)
             block_box.exec()
             return False
 
@@ -715,17 +1408,10 @@ def launch_updater(parent_window=None, tr_func=None):
         if hasattr(parent_window, "get_app_icon"):
             confirm_box.setWindowIcon(parent_window.get_app_icon())
         confirm_box.setIcon(QMessageBox.Icon.Question)
-        conf_title = tr_func("title_confirm") if callable(tr_func) else "Confirm Action"
-        conf_msg = tr_func("upd_msg_handoff_warn") if callable(tr_func) else (
-            "Warning:\nThis action will completely close TriCoreDownloader to initialize the independent updater module.\n\nDo you want to continue?"
-        )
-        yes_label = tr_func("btn_yes") if callable(tr_func) else "Yes"
-        no_label = tr_func("btn_no") if callable(tr_func) else "No"
-
-        confirm_box.setWindowTitle(conf_title)
-        confirm_box.setText(conf_msg)
-        btn_yes = confirm_box.addButton(yes_label, QMessageBox.ButtonRole.YesRole)
-        btn_no = confirm_box.addButton(no_label, QMessageBox.ButtonRole.NoRole)
+        confirm_box.setWindowTitle(tr_func("title_confirm"))
+        confirm_box.setText(tr_func("upd_msg_handoff_warn"))
+        btn_yes = confirm_box.addButton(tr_func("btn_yes"), QMessageBox.ButtonRole.YesRole)
+        confirm_box.addButton(tr_func("btn_no"), QMessageBox.ButtonRole.NoRole)
         confirm_box.setDefaultButton(btn_yes)
         confirm_box.exec()
 
@@ -741,33 +1427,7 @@ def launch_updater(parent_window=None, tr_func=None):
 
     is_frozen = getattr(sys, "frozen", False)
 
-    clean_env = os.environ.copy()
-    clean_env.pop("_MEIPASS2", None)
-    clean_env.pop("_MEIPASS", None)
-    clean_env.pop("APPDIR", None)
-
-    if sys.platform.startswith("linux"):
-        clean_env.pop("OWD", None)
-        clean_env.pop("ARGV0", None)
-        clean_env.pop("LD_LIBRARY_PATH", None)
-        clean_env.pop("LD_LIBRARY_PATH_ORIG", None)
-        clean_env.pop("LD_PRELOAD", None)
-        clean_env.pop("QT_PLUGIN_PATH", None)
-        clean_env.pop("QML2_IMPORT_PATH", None)
-        clean_env.pop("PYTHONPATH", None)
-        clean_env.pop("PYTHONHOME", None)
-        clean_env.pop("PYINSTALLER_RESET_ENVIRONMENT", None)
-        for env_key in ("PATH", "XDG_DATA_DIRS", "GI_TYPELIB_PATH", "GST_PLUGIN_SYSTEM_PATH", "GST_PLUGIN_PATH"):
-            if env_key in clean_env:
-                filtered = [
-                    p for p in clean_env[env_key].split(os.pathsep)
-                    if p and not p.startswith(("/tmp/.mount_", "/tmp/_MEI", "/tmp/appimage_extracted_"))
-                ]
-                if filtered:
-                    clean_env[env_key] = os.pathsep.join(filtered)
-                else:
-                    clean_env.pop(env_key, None)
-        clean_env["APPIMAGE_EXTRACT_AND_RUN"] = "1"
+    clean_env = build_clean_subprocess_env(set_appimage_extract=True)
 
     if parent_window and hasattr(parent_window, "app_lock") and parent_window.app_lock.isLocked():
         try:
@@ -784,7 +1444,7 @@ def launch_updater(parent_window=None, tr_func=None):
             clean_env["ORIGINAL_APPIMAGE"] = current_exe
         elif sys.platform == "darwin" and ".app" in os.path.abspath(sys.executable):
             current_exe = os.path.abspath(sys.executable)
-            mac_bundle = _get_mac_app_bundle_path(current_exe)
+            mac_bundle = get_mac_app_bundle_path(current_exe)
             base_dir = mac_bundle
             orig_target = mac_bundle
         else:
@@ -815,113 +1475,119 @@ def launch_updater(parent_window=None, tr_func=None):
             if sys.platform.startswith("linux"):
                 kwargs["close_fds"] = True
 
+        debug_log_path = os.path.join(str(APPDATA_DIR), "updater_debug.log")
+
+        def _verify_spawn(cmd_args, spawn_kwargs, label):
+            log_f = None
+            try:
+                os.makedirs(str(APPDATA_DIR), exist_ok=True)
+                log_f = open(debug_log_path, "w+", encoding="utf-8", errors="replace")
+            except Exception:
+                log_f = None
+
+            local_kwargs = dict(spawn_kwargs)
+            if log_f is not None:
+                local_kwargs["stdout"] = log_f
+                local_kwargs["stderr"] = subprocess.STDOUT
+
+            try:
+                proc = subprocess.Popen(cmd_args, **local_kwargs)
+                for _ in range(12):
+                    QApplication.processEvents()
+                    time.sleep(0.1)
+                    if proc.poll() is not None:
+                        break
+
+                alive = (proc.poll() is None)
+                if alive and sys.platform.startswith("linux"):
+                    alive = os.path.exists(f"/proc/{proc.pid}")
+
+                if alive:
+                    if log_f is not None:
+                        try:
+                            log_f.close()
+                        except Exception:
+                            pass
+                    return True, ""
+
+                rc = proc.returncode
+                if rc == 0:
+                    if log_f is not None:
+                        try:
+                            log_f.close()
+                        except Exception:
+                            pass
+                    return True, ""
+                out_txt = ""
+                if log_f is not None:
+                    try:
+                        log_f.flush()
+                        log_f.seek(0)
+                        out_txt = log_f.read().strip()
+                        log_f.close()
+                    except Exception:
+                        pass
+                return False, tr_func("launch_exit_code").format(label=label, code=rc, output=out_txt or tr_func("launch_no_output"))
+            except Exception as exc:
+                out_txt = ""
+                if log_f is not None:
+                    try:
+                        log_f.flush()
+                        log_f.seek(0)
+                        out_txt = log_f.read().strip()
+                        log_f.close()
+                    except Exception:
+                        pass
+                return False, tr_func("launch_exception").format(label=label, error=repr(exc), output=out_txt or tr_func("launch_no_output"))
+
+        launched_ok = False
+        error_reasons = []
+
         if sys.platform.startswith("linux"):
-            launched_ok = False
-            error_reasons = []
-            debug_log_path = os.path.join(str(APPDATA_DIR), "linux_updater_debug.log")
-
-            def _try_linux_spawn(spawn_env, label):
-                log_file = None
-                try:
-                    os.makedirs(str(APPDATA_DIR), exist_ok=True)
-                    log_file = open(debug_log_path, "w+", encoding="utf-8", errors="replace")
-                except Exception:
-                    log_file = None
-
-                local_kwargs = dict(kwargs)
-                local_kwargs["env"] = spawn_env
-                if log_file is not None:
-                    local_kwargs["stdout"] = log_file
-                    local_kwargs["stderr"] = subprocess.STDOUT
-
-                try:
-                    proc = subprocess.Popen(args, **local_kwargs)
-                    for _ in range(15):
-                        QApplication.processEvents()
-                        time.sleep(0.1)
-                        if proc.poll() is not None:
-                            break
-                    if proc.poll() is None and os.path.exists(f"/proc/{proc.pid}"):
-                        if log_file is not None:
-                            try:
-                                log_file.close()
-                            except Exception:
-                                pass
-                        return True
-                    rc = proc.returncode
-                    out_txt = ""
-                    if log_file is not None:
-                        try:
-                            log_file.flush()
-                            log_file.seek(0)
-                            out_txt = log_file.read().strip()
-                            log_file.close()
-                        except Exception:
-                            pass
-                    error_reasons.append(f"{label}: process exited prematurely with code {rc}.\nOutput:\n{out_txt or '<no output>'}")
-                    return False
-                except Exception as exc:
-                    out_txt = ""
-                    if log_file is not None:
-                        try:
-                            log_file.flush()
-                            log_file.seek(0)
-                            out_txt = log_file.read().strip()
-                            log_file.close()
-                        except Exception:
-                            pass
-                    error_reasons.append(f"{label}: exception {repr(exc)}.\nOutput:\n{out_txt or '<no output>'}")
-                    return False
-
-            launched_ok = _try_linux_spawn(clean_env, "Attempt 1 (APPIMAGE_EXTRACT_AND_RUN=1)")
-
+            launched_ok, err_msg = _verify_spawn(args, kwargs, tr_func("launch_attempt").format(number=1))
             if not launched_ok:
+                error_reasons.append(err_msg)
                 fallback_env = clean_env.copy()
                 fallback_env.pop("APPIMAGE_EXTRACT_AND_RUN", None)
-                launched_ok = _try_linux_spawn(fallback_env, "Attempt 2 (Standard execution)")
-
+                fallback_kwargs = dict(kwargs)
+                fallback_kwargs["env"] = fallback_env
+                launched_ok, err_msg_fb = _verify_spawn(args, fallback_kwargs, tr_func("launch_attempt").format(number=2))
+                if not launched_ok:
+                    error_reasons.append(err_msg_fb)
+        else:
+            launched_ok, err_msg = _verify_spawn(args, kwargs, tr_func("launch_attempt").format(number=1))
             if not launched_ok:
-                if parent_window:
-                    parent_window._is_restarting = False
-                    if hasattr(parent_window, "app_lock"):
-                        try:
-                            parent_window.app_lock.tryLock(100)
-                        except Exception:
-                            pass
-                    details = (
-                        f"Unable to launch the update module.\n\n"
-                        f"Target executable: {current_exe} (exists={os.path.exists(current_exe)})\n"
-                        f"Command: {' '.join(args)}\n"
-                        f"APPIMAGE={os.environ.get('APPIMAGE')}\n"
-                        f"ORIGINAL_APPIMAGE={os.environ.get('ORIGINAL_APPIMAGE')}\n\n"
-                        + "\n\n".join(error_reasons)
-                    )
-                    err_box = QMessageBox(parent_window)
-                    if hasattr(parent_window, "get_app_icon"):
-                        err_box.setWindowIcon(parent_window.get_app_icon())
-                    err_box.setIcon(QMessageBox.Icon.Critical)
-                    err_box.setWindowTitle("Error")
-                    err_box.setText(details)
-                    err_box.exec()
-                return False
+                error_reasons.append(err_msg)
 
+        if not launched_ok:
             if parent_window:
-                parent_window.hide()
-            QApplication.processEvents()
-            time.sleep(0.15)
-            if parent_window:
-                parent_window.close()
-            if QApplication.instance():
-                QApplication.instance().quit()
-            return True
+                parent_window._is_restarting = False
+                if hasattr(parent_window, "app_lock"):
+                    try:
+                        parent_window.app_lock.tryLock(100)
+                    except Exception:
+                        pass
+                err_box = QMessageBox(parent_window)
+                if hasattr(parent_window, "get_app_icon"):
+                    err_box.setWindowIcon(parent_window.get_app_icon())
+                err_box.setIcon(QMessageBox.Icon.Critical)
+                err_box.setWindowTitle(tr_func("msg_error_title"))
+                err_box.setText(tr_func("upd_err_launch"))
+                err_box.setDetailedText("\n\n".join(
+                    [tr_func("launch_fail_details").format(target=current_exe, command=" ".join(args))] + error_reasons
+                ))
+                err_box.addButton(tr_func("btn_ok"), QMessageBox.ButtonRole.AcceptRole)
+                err_box.exec()
+            return False
 
-        subprocess.Popen(args, **kwargs)
-
+        if parent_window:
+            parent_window.hide()
+        QApplication.processEvents()
+        time.sleep(0.15)
         if parent_window:
             parent_window.close()
         if QApplication.instance():
             QApplication.instance().quit()
-
         return True
 
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -938,8 +1604,9 @@ def launch_updater(parent_window=None, tr_func=None):
             if hasattr(parent_window, "get_app_icon"):
                 err_box.setWindowIcon(parent_window.get_app_icon())
             err_box.setIcon(QMessageBox.Icon.Critical)
-            err_box.setWindowTitle("Error")
-            err_box.setText(f"Unable to launch the update module:\nUpdater.py script not found at:\n{updater_path}")
+            err_box.setWindowTitle(tr_func("msg_error_title"))
+            err_box.setText(tr_func("upd_err_missing_script").format(updater_path))
+            err_box.addButton(tr_func("btn_ok"), QMessageBox.ButtonRole.AcceptRole)
             err_box.exec()
         return False
 
@@ -961,7 +1628,7 @@ def launch_updater(parent_window=None, tr_func=None):
         target_script = updater_path
 
     kwargs = {
-        "cwd": base_dir,
+        "cwd": os.path.expanduser("~"),
         "env": clean_env,
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
@@ -974,190 +1641,112 @@ def launch_updater(parent_window=None, tr_func=None):
         if sys.platform.startswith("linux"):
             kwargs["close_fds"] = True
 
-    if sys.platform.startswith("linux"):
-        error_reasons = []
-        debug_log_path = os.path.join(str(APPDATA_DIR), "linux_updater_debug.log")
-        cmd_a = [sys.executable, target_script, "--install-dir", base_dir, "--original-target", orig_target]
-        log_file = None
+    debug_log_path = os.path.join(str(APPDATA_DIR), "updater_debug.log")
+
+    def _verify_script_spawn(script_file, label):
+        log_f = None
         try:
             os.makedirs(str(APPDATA_DIR), exist_ok=True)
-            log_file = open(debug_log_path, "w+", encoding="utf-8", errors="replace")
-            kwargs["stdout"] = log_file
-            kwargs["stderr"] = subprocess.STDOUT
+            log_f = open(debug_log_path, "w+", encoding="utf-8", errors="replace")
         except Exception:
-            log_file = None
+            log_f = None
 
-        proc = None
+        local_kwargs = dict(kwargs)
+        if log_f is not None:
+            local_kwargs["stdout"] = log_f
+            local_kwargs["stderr"] = subprocess.STDOUT
+
+        cmd = [sys.executable, script_file, "--install-dir", base_dir, "--original-target", orig_target]
         try:
-            proc = subprocess.Popen(cmd_a, **kwargs)
+            proc = subprocess.Popen(cmd, **local_kwargs)
             for _ in range(12):
                 QApplication.processEvents()
                 time.sleep(0.1)
                 if proc.poll() is not None:
                     break
-        except Exception as exc:
-            error_reasons.append(f"Attempt 1 exception: {repr(exc)}")
 
-        if proc is None or proc.poll() is not None:
+            alive = (proc.poll() is None)
+            if alive and sys.platform.startswith("linux"):
+                alive = os.path.exists(f"/proc/{proc.pid}")
+
+            if alive:
+                if log_f is not None:
+                    try:
+                        log_f.close()
+                    except Exception:
+                        pass
+                return True, ""
+
+            rc = proc.returncode
+            if rc == 0:
+                if log_f is not None:
+                    try:
+                        log_f.close()
+                    except Exception:
+                        pass
+                return True, ""
             out_txt = ""
-            if log_file is not None:
+            if log_f is not None:
                 try:
-                    log_file.flush()
-                    log_file.seek(0)
-                    out_txt = log_file.read().strip()
-                    log_file.close()
+                    log_f.flush()
+                    log_f.seek(0)
+                    out_txt = log_f.read().strip()
+                    log_f.close()
                 except Exception:
                     pass
-            if proc is not None:
-                error_reasons.append(f"Attempt 1 ({os.path.basename(target_script)}) exited with code {proc.returncode}.\nOutput:\n{out_txt or '<no output>'}")
-
-            if target_script != updater_path:
-                cmd_b = [sys.executable, updater_path, "--install-dir", base_dir, "--original-target", orig_target]
-                log_file_b = None
+            return False, tr_func("launch_exit_code").format(label=label, code=rc, output=out_txt or tr_func("launch_no_output"))
+        except Exception as exc:
+            out_txt = ""
+            if log_f is not None:
                 try:
-                    log_file_b = open(debug_log_path, "w+", encoding="utf-8", errors="replace")
-                    kwargs["stdout"] = log_file_b
-                    kwargs["stderr"] = subprocess.STDOUT
+                    log_f.flush()
+                    log_f.seek(0)
+                    out_txt = log_f.read().strip()
+                    log_f.close()
                 except Exception:
-                    log_file_b = None
-                try:
-                    proc = subprocess.Popen(cmd_b, **kwargs)
-                    for _ in range(12):
-                        QApplication.processEvents()
-                        time.sleep(0.1)
-                        if proc.poll() is not None:
-                            break
-                except Exception as exc:
-                    error_reasons.append(f"Attempt 2 exception: {repr(exc)}")
+                    pass
+            return False, tr_func("launch_exception").format(label=label, error=repr(exc), output=out_txt or tr_func("launch_no_output"))
 
-                if proc is None or proc.poll() is not None:
-                    out_txt_b = ""
-                    if log_file_b is not None:
-                        try:
-                            log_file_b.flush()
-                            log_file_b.seek(0)
-                            out_txt_b = log_file_b.read().strip()
-                            log_file_b.close()
-                        except Exception:
-                            pass
-                    if proc is not None:
-                        error_reasons.append(f"Attempt 2 (Updater.py) exited with code {proc.returncode}.\nOutput:\n{out_txt_b or '<no output>'}")
-                elif log_file_b is not None:
-                    try:
-                        log_file_b.close()
-                    except Exception:
-                        pass
-        elif log_file is not None:
-            try:
-                log_file.close()
-            except Exception:
-                pass
+    error_reasons = []
+    launched_ok, err_msg = _verify_script_spawn(target_script, tr_func("launch_attempt").format(number=1))
+    if not launched_ok:
+        error_reasons.append(err_msg)
+        if target_script != updater_path:
+            launched_ok, err_msg_b = _verify_script_spawn(updater_path, tr_func("launch_attempt").format(number=2))
+            if not launched_ok:
+                error_reasons.append(err_msg_b)
 
-        if proc is None or proc.poll() is not None:
-            if parent_window:
-                parent_window._is_restarting = False
-                if hasattr(parent_window, "app_lock"):
-                    try:
-                        parent_window.app_lock.tryLock(100)
-                    except Exception:
-                        pass
-                details = (
-                    f"Unable to launch the update module.\n\n"
-                    f"Command: {' '.join(cmd_a)}\n\n"
-                    + "\n\n".join(error_reasons)
-                )
-                err_box = QMessageBox(parent_window)
-                if hasattr(parent_window, "get_app_icon"):
-                    err_box.setWindowIcon(parent_window.get_app_icon())
-                err_box.setIcon(QMessageBox.Icon.Critical)
-                err_box.setWindowTitle("Error")
-                err_box.setText(details)
-                err_box.exec()
-            return False
-
+    if not launched_ok:
         if parent_window:
-            parent_window.hide()
-        QApplication.processEvents()
-        time.sleep(0.15)
-    else:
-        proc = subprocess.Popen(
-            [sys.executable, target_script, "--install-dir", base_dir, "--original-target", orig_target],
-            **kwargs
-        )
-        time.sleep(0.25)
-        if proc.poll() is not None and target_script != updater_path:
-            subprocess.Popen(
-                [sys.executable, updater_path, "--install-dir", base_dir, "--original-target", orig_target],
-                **kwargs
-            )
+            parent_window._is_restarting = False
+            if hasattr(parent_window, "app_lock"):
+                try:
+                    parent_window.app_lock.tryLock(100)
+                except Exception:
+                    pass
+            err_box = QMessageBox(parent_window)
+            if hasattr(parent_window, "get_app_icon"):
+                err_box.setWindowIcon(parent_window.get_app_icon())
+            err_box.setIcon(QMessageBox.Icon.Critical)
+            err_box.setWindowTitle(tr_func("msg_error_title"))
+            err_box.setText(tr_func("upd_err_launch"))
+            err_box.setDetailedText("\n\n".join(
+                [tr_func("launch_fail_details").format(target=target_script, command=f"{sys.executable} {target_script}")] + error_reasons
+            ))
+            err_box.addButton(tr_func("btn_ok"), QMessageBox.ButtonRole.AcceptRole)
+            err_box.exec()
+        return False
 
+    if parent_window:
+        parent_window.hide()
+    QApplication.processEvents()
+    time.sleep(0.15)
     if parent_window:
         parent_window.close()
     if QApplication.instance():
         QApplication.instance().quit()
 
     return True
-
-
-class AutoCloseDialog(QDialog):
-    def __init__(self, title, message, timeout_sec, btn_template_text, parent=None):
-        super().__init__(parent)
-        self.timeout = timeout_sec
-        self.btn_template = btn_template_text
-
-        self.setWindowTitle(title)
-        self.setMinimumSize(400, 200)
-        self.setModal(True)
-        self.setWindowModality(Qt.WindowModality.ApplicationModal)
-        self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.WindowTitleHint | Qt.WindowType.WindowCloseButtonHint)
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 24, 24, 24)
-        layout.setSpacing(16)
-
-        lbl = QLabel(message)
-        lbl.setObjectName("DialogText")
-        lbl.setWordWrap(True)
-        lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(lbl)
-
-        layout.addStretch()
-
-        self.btn = QPushButton(self.btn_template.format(self.timeout))
-        self.btn.setObjectName("btnActionDialog")
-        self.btn.clicked.connect(self.accept)
-        self.btn.setMinimumWidth(120)
-
-        btn_layout = QHBoxLayout()
-        btn_layout.addStretch()
-        btn_layout.addWidget(self.btn)
-        btn_layout.addStretch()
-        layout.addLayout(btn_layout)
-
-        self.timer = QTimer(self)
-        self.timer.timeout.connect(self.tick)
-        self.timer.start(1000)
-
-    def showEvent(self, event):
-        super().showEvent(event)
-        _animate_dialog_open(self)
-        QTimer.singleShot(50, self._force_foreground)
-
-    def _force_foreground(self):
-        self.raise_()
-        self.activateWindow()
-
-    def tick(self):
-        self.timeout -= 1
-        self.btn.setText(self.btn_template.format(self.timeout))
-        if self.timeout <= 0:
-            self.timer.stop()
-            self.accept()
-
-    def closeEvent(self, event):
-        if hasattr(self, "timer") and self.timer.isActive():
-            self.timer.stop()
-        super().closeEvent(event)
 
 
 class EulaDialog(QDialog):
@@ -1169,6 +1758,7 @@ class EulaDialog(QDialog):
         self.dont_show_again = False
 
         self.setWindowTitle(self.T("eula_title"))
+        self.setProperty("tcdNoHeySound", True)
         self.setModal(True)
         self.setWindowModality(Qt.WindowModality.ApplicationModal)
         self.setMinimumWidth(600)
@@ -1181,10 +1771,11 @@ class EulaDialog(QDialog):
         lang_layout = QHBoxLayout()
         lang_layout.addStretch()
         self.combo_lang = QComboBox()
-        self.combo_lang.addItems([self.T("lang_en"), self.T("lang_fr")])
+        for lang_code, lang_name in available_languages():
+            self.combo_lang.addItem(lang_name, lang_code)
 
-        current_lang = str(self.parent_app.config.get("lang") or "en").lower()
-        self.combo_lang.setCurrentIndex(1 if current_lang == "fr" else 0)
+        current_idx = self.combo_lang.findData(config_code(self.parent_app.config.get("lang")))
+        self.combo_lang.setCurrentIndex(current_idx if current_idx >= 0 else 0)
         self.combo_lang.currentIndexChanged.connect(self.change_language)
 
         lang_layout.addWidget(self.combo_lang)
@@ -1232,7 +1823,6 @@ class EulaDialog(QDialog):
 
     def showEvent(self, event):
         super().showEvent(event)
-        _animate_dialog_open(self)
         QTimer.singleShot(50, self._force_foreground)
 
     def _force_foreground(self):
@@ -1244,7 +1834,7 @@ class EulaDialog(QDialog):
         self.accept()
 
     def change_language(self, index):
-        new_lang = "FR" if index == 1 else "EN"
+        new_lang = self.combo_lang.itemData(index) or config_code(None)
         self.parent_app.config["lang"] = new_lang
         save_config(self.parent_app.config)
 
@@ -1265,14 +1855,14 @@ class EulaDialog(QDialog):
         if hasattr(self.parent_app, "retranslate_ui"):
             self.parent_app.retranslate_ui()
 
-        if hasattr(self.parent_app, "combo_lang"):
-            self.parent_app.combo_lang.blockSignals(True)
-            target_idx = self.parent_app.combo_lang.findData(new_lang)
-            if target_idx >= 0:
-                self.parent_app.combo_lang.setCurrentIndex(target_idx)
-            else:
-                self.parent_app.combo_lang.setCurrentIndex(index)
-            self.parent_app.combo_lang.blockSignals(False)
+        for combo_attr in ("combo_lang", "combo_welcome_lang"):
+            if hasattr(self.parent_app, combo_attr):
+                combo = getattr(self.parent_app, combo_attr)
+                combo.blockSignals(True)
+                target_idx = combo.findData(new_lang)
+                if target_idx >= 0:
+                    combo.setCurrentIndex(target_idx)
+                combo.blockSignals(False)
 
 
 class ClickableLineEdit(QLineEdit):
@@ -1315,3 +1905,192 @@ class ClickableLineEdit(QLineEdit):
                     event.acceptProposedAction()
                     return
         event.ignore()
+
+
+class WelcomeConsoleButton(QPushButton):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._hover_suppress_paint = False
+        self._hover_overlay = None
+        self._hover_scale = 1.0
+        self._hover_offset_y = 0.0
+        self._hover_pm = None
+
+    def _capture_hover_pixmap(self):
+        w, h = self.width(), self.height()
+        if w <= 0 or h <= 0:
+            return None
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        pm = QPixmap(max(1, int(round(w * dpr))), max(1, int(round(h * dpr))))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.GlobalColor.transparent)
+        prev = self._hover_suppress_paint
+        self._hover_suppress_paint = False
+        try:
+            self.render(pm, flags=QWidget.RenderFlag.DrawChildren)
+        finally:
+            self._hover_suppress_paint = prev
+        return pm
+
+    def _clear_hover_overlay(self):
+        try:
+            from .app_utils_dialogs import cancel_tween
+            cancel_tween(self, "welcome_hover")
+        except Exception:
+            pass
+        ov = self._hover_overlay
+        self._hover_overlay = None
+        self._hover_pm = None
+        self._hover_suppress_paint = False
+        self._hover_scale = 1.0
+        self._hover_offset_y = 0.0
+        if ov is not None:
+            try:
+                ov.hide()
+                ov.deleteLater()
+            except RuntimeError:
+                pass
+        try:
+            self.update()
+        except RuntimeError:
+            pass
+
+    def _apply_hover_frame(self, scale, offset_y):
+        parent = self.parentWidget()
+        if parent is None or not self.isVisible() or not self.isEnabled():
+            self._clear_hover_overlay()
+            return
+        if self._hover_pm is None:
+            self._hover_pm = self._capture_hover_pixmap()
+        if self._hover_pm is None:
+            return
+        self._hover_scale = scale
+        self._hover_offset_y = offset_y
+        pad_x, pad_y = 16, 14
+        rect = self.geometry().adjusted(-pad_x, -pad_y, pad_x, pad_y)
+        created = False
+        if self._hover_overlay is None or self._hover_overlay.parentWidget() is not parent:
+            old_ov = self._hover_overlay
+            if old_ov is not None:
+                try:
+                    old_ov.hide()
+                    old_ov.deleteLater()
+                except RuntimeError:
+                    pass
+            self._hover_overlay = _BounceOverlay(parent, self._hover_pm, self.size())
+            created = True
+        if created or self._hover_overlay.geometry() != rect:
+            self._hover_overlay.setGeometry(rect)
+        if created or not self._hover_overlay.isVisible():
+            self._hover_overlay.raise_()
+            self._hover_overlay.show()
+        if not self._hover_suppress_paint:
+            self._hover_suppress_paint = True
+            self.update()
+        self._hover_overlay.set_frame(scale, self._hover_pm, self.size(), offset_y=offset_y)
+
+    def _animate_hover(self, entering):
+        if not self.isEnabled() or not self.isVisible() or self.graphicsEffect() is not None:
+            self._clear_hover_overlay()
+            return
+        try:
+            from .app_utils_dialogs import run_tween, cancel_tween, _ease_out_cubic, _motion_state
+            if _motion_state.get("instant"):
+                self._clear_hover_overlay()
+                return
+            cancel_tween(self, "welcome_hover")
+            self._hover_pm = None
+            s0 = self._hover_scale
+            y0 = self._hover_offset_y
+            s1 = 1.045 if entering else 1.0
+            y1 = -2.5 if entering else 0.0
+
+            def _step(v):
+                self._apply_hover_frame(s0 + (s1 - s0) * v, y0 + (y1 - y0) * v)
+
+            def _done():
+                if not entering:
+                    self._clear_hover_overlay()
+
+            run_tween(
+                self,
+                "welcome_hover",
+                140,
+                _ease_out_cubic,
+                _step,
+                on_done=_done,
+                widget=self,
+            )
+        except Exception:
+            self._clear_hover_overlay()
+
+    def paintEvent(self, event):
+        if self._hover_suppress_paint:
+            return
+        super().paintEvent(event)
+
+    def enterEvent(self, event):
+        super().enterEvent(event)
+        self._animate_hover(True)
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        self._animate_hover(False)
+
+    def mousePressEvent(self, event):
+        self._clear_hover_overlay()
+        super().mousePressEvent(event)
+
+    def hideEvent(self, event):
+        self._clear_hover_overlay()
+        super().hideEvent(event)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.EnabledChange:
+            if not self.isEnabled():
+                self._clear_hover_overlay()
+                self.setCursor(Qt.CursorShape.ArrowCursor)
+            else:
+                self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._hover_overlay is not None:
+            self._hover_pm = None
+            self._apply_hover_frame(self._hover_scale, self._hover_offset_y)
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        if self._hover_overlay is not None:
+            pad_x, pad_y = 16, 14
+            self._hover_overlay.setGeometry(self.geometry().adjusted(-pad_x, -pad_y, pad_x, pad_y))
+
+
+class JoyConButton(WelcomeConsoleButton):
+    LEFT = "#00C3E3"
+    RIGHT = "#FF4554"
+    BORDER = 2
+    RADIUS = 12
+
+    def paintEvent(self, event):
+        if self._hover_suppress_paint:
+            return
+        super().paintEvent(event)
+        if not (self.underMouse() and self.isEnabled()):
+            return
+        gradient = QLinearGradient(0, 0, self.width(), 0)
+        gradient.setColorAt(0.0, QColor(self.LEFT))
+        gradient.setColorAt(0.4999, QColor(self.LEFT))
+        gradient.setColorAt(0.5, QColor(self.RIGHT))
+        gradient.setColorAt(1.0, QColor(self.RIGHT))
+        inset = self.BORDER / 2
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(QBrush(gradient), self.BORDER))
+        painter.drawRoundedRect(
+            QRectF(self.rect()).adjusted(inset, inset, -inset, -inset),
+            self.RADIUS - inset,
+            self.RADIUS - inset,
+        )
+        painter.end()

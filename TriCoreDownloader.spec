@@ -1,3 +1,4 @@
+import importlib.util
 import os
 import re
 import sys
@@ -19,47 +20,63 @@ app_version = match.group(1).strip().lstrip("v")
 
 datas = []
 candidate_datas = [
-    ("TriCoreDownloader/titles_cafe.json", "TriCoreDownloader"),
+    ("TriCoreDownloader/CAFE/titles_cafe.json", "TriCoreDownloader/CAFE"),
+    ("TriCoreDownloader/CAFE/titlelist_wup_wiiu.csv", "TriCoreDownloader/CAFE"),
+    ("TriCoreDownloader/CAFE/titlelist_wupv_vwii.csv", "TriCoreDownloader/CAFE"),
+    ("TriCoreDownloader/CTR/titlelist_ctr.csv", "TriCoreDownloader/CTR"),
+    ("TriCoreDownloader/CTR/titlelist_ktr.csv", "TriCoreDownloader/CTR"),
     ("TriCoreDownloader/Songs", "TriCoreDownloader/Songs"),
-    ("TriCoreDownloader/Songs", "Songs"),
     ("TriCoreDownloader/Languages", "TriCoreDownloader/Languages"),
     ("icons", "icons"),
     ("icons/TriCoreDownloader.png", "TriCoreDownloader"),
+    ("Updater.py", "."),
 ]
 if sys.platform == "darwin":
     candidate_datas.append(("icons/TriCoreDownloader.Apple.svg", "icons"))
 
 for src_rel, dst_rel in candidate_datas:
     src_abs = os.path.join(base_dir, src_rel)
-    if os.path.exists(src_abs):
-        datas.append((src_rel, dst_rel))
+    if not os.path.exists(src_abs):
+        raise FileNotFoundError(f"Missing bundled resource: {src_rel}")
+    datas.append((src_abs, dst_rel))
 
 binaries = []
 hiddenimports = [
-    "netifaces2",
     "darkdetect",
     "PyQt6.QtSvg",
     "PyQt6.QtMultimedia",
     "Updater",
 ]
 
-for pkg in ("cryptography", "pyctr", "py7zr", "certifi"):
-    try:
-        tmp_ret = collect_all(pkg)
-        datas += tmp_ret[0]
-        binaries += tmp_ret[1]
-        hiddenimports += tmp_ret[2]
-    except Exception:
-        pass
+required = ("PyQt6", "requests", "urllib3", "certifi", "cryptography", "pyctr", "py7zr", "darkdetect")
+missing = [name for name in required if importlib.util.find_spec(name) is None]
+allowed = set() if os.environ.get("CI") else set(os.environ.get("TCD_LOCAL_BUILD_WITHOUT", "").split(","))
+blocking = [name for name in missing if name not in allowed]
+if blocking:
+    raise RuntimeError(f"Missing build dependencies: {', '.join(blocking)} (pip install -r requirements-build.txt)")
+if missing:
+    print(f"WARNING: local test build without {', '.join(missing)}. Do not publish this executable.")
 
-try:
-    hiddenimports += collect_submodules("TriCoreDownloader.Languages")
-except Exception:
-    pass
+for pkg in ("cryptography", "pyctr", "py7zr", "certifi"):
+    collected_datas, collected_binaries, collected_imports = collect_all(pkg)
+    datas += collected_datas
+    binaries += collected_binaries
+    hiddenimports += collected_imports
+
+if sys.platform == "win32":
+    for folder in ("abi3t-compat", "DLLs", ""):
+        candidate = os.path.join(sys.base_prefix, folder, "python3t.dll")
+        if os.path.isfile(candidate):
+            binaries += [(candidate, "."), (candidate, "cryptography/hazmat/bindings")]
+            break
+
+hiddenimports += collect_submodules("TriCoreDownloader.Languages")
 
 excludes = [
     "PyQt6.QtWebEngineCore",
     "PyQt6.QtWebEngineWidgets",
+    "PyQt6.QtWebChannel",
+    "PyQt6.QtWebSockets",
     "PyQt6.QtQml",
     "PyQt6.QtQuick",
     "PyQt6.QtQuickWidgets",
@@ -71,19 +88,36 @@ excludes = [
     "PyQt6.QtDBus",
     "PyQt6.QtDesigner",
     "PyQt6.QtHelp",
+    "PyQt6.QtMultimediaWidgets",
     "PyQt6.QtNfc",
     "PyQt6.QtOpenGL",
     "PyQt6.QtOpenGLWidgets",
+    "PyQt6.QtPrintSupport",
     "PyQt6.QtRemoteObjects",
     "PyQt6.QtSensors",
     "PyQt6.QtSerialPort",
+    "PyQt6.QtSpatialAudio",
     "PyQt6.QtSql",
     "PyQt6.QtTest",
+    "PyQt6.QtTextToSpeech",
     "PyQt6.QtXml",
     "tkinter",
     "unittest",
     "pydoc",
+    "doctest",
+    "test",
+    "idlelib",
+    "ensurepip",
+    "pip",
+    "setuptools",
+    "wheel",
 ]
+
+if sys.platform.startswith("linux"):
+    if "PyQt6.QtDBus" in excludes:
+        excludes.remove("PyQt6.QtDBus")
+    if "PyQt6.QtDBus" not in hiddenimports:
+        hiddenimports.append("PyQt6.QtDBus")
 
 
 def resolve_icon(candidates):
@@ -232,7 +266,7 @@ elif sys.platform == "darwin":
             "CFBundleName": "TriCoreDownloader",
             "CFBundleShortVersionString": app_version,
             "CFBundleVersion": app_version,
-            "LSMinimumSystemVersion": "13.0",
+            "LSMinimumSystemVersion": "14.0",
             "NSHighResolutionCapable": True,
             "NSPrincipalClass": "NSApplication",
         },

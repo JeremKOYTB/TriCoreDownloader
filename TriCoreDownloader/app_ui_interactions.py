@@ -1,20 +1,23 @@
 import os
 import sys
-import time
+import re
 import datetime
 import subprocess
 import json
-import stat
-from pathlib import Path
-from PyQt6.QtWidgets import (
-    QMessageBox, QWidget, QGraphicsOpacityEffect, QDialog,
-    QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QApplication
+import shlex
+import shutil
+import logging
+import urllib.request
+from PyQt6 .QtWidgets import (
+QMessageBox ,QDialog ,
+QVBoxLayout ,QHBoxLayout ,QPushButton ,QLabel ,QApplication ,QCheckBox ,QWidget
 )
-from PyQt6.QtCore import Qt, QTimer, QPropertyAnimation, QEasingCurve, QByteArray
-from PyQt6.QtGui import QIcon, QPixmap, QColor
+from PyQt6.QtCore import Qt, QTimer, QByteArray, QUrl, QPoint
+from PyQt6.QtGui import QIcon, QPixmap, QDesktopServices
 
-from .config import EULA_FILE, CONFIG_FILE, APPDATA_DIR, APP_VERSION, save_config
+from .config import EULA_FILE, CONFIG_FILE, APPDATA_DIR, APP_VERSION, TESTED_PYTHON, save_config
 from .custom_widgets import EulaDialog
+from .app_utils_dialogs import crossfade, urlopen as urlopen_safe
 from .logos import (
     NX_LOGO_SVG, CTR_LOGO_WHITE_SVG, CTR_LOGO_BLACK_SVG, CTR_LOGO_CLEAN_SVG,
     CAFE_LOGO_SVG, VOL_MUTE_SVG, VOL_LOW_SVG, VOL_HIGH_SVG,
@@ -27,1215 +30,1248 @@ _VOL_CACHE = {}
 if sys.platform.startswith("linux") and os.environ.get("APPIMAGE") and not os.environ.get("ORIGINAL_APPIMAGE"):
     os.environ["ORIGINAL_APPIMAGE"] = os.path.abspath(os.environ["APPIMAGE"])
 
-
-def get_mac_app_bundle_path(path):
-    abs_path = os.path.abspath(path)
-    parts = abs_path.split(os.sep)
-    for i, part in enumerate(parts):
-        if part.endswith(".app"):
-            return os.sep.join(parts[:i + 1])
-    return abs_path
-
-
-def check_path_permissions(target_path, check_writable=True):
-    try:
-        p = os.path.abspath(target_path)
-        while not os.path.exists(p):
-            parent = os.path.dirname(p)
-            if parent == p:
+def check_path_permissions (target_path ,check_writable =True ):
+    try :
+        p =os .path .abspath (target_path )
+        while not os .path .exists (p ):
+            parent =os .path .dirname (p )
+            if parent ==p :
                 break
-            p = parent
+            p =parent
 
-        mode = os.R_OK | (os.W_OK if check_writable else 0)
-        return os.access(p, mode)
-    except Exception:
+        mode =os .R_OK |(os .W_OK if check_writable else 0 )
+        return os .access (p ,mode )
+    except Exception :
         return False
 
+class UiInteractionsMixin :
+    def _is_dark_theme (self ):
+        theme_pref =self .config .get ("theme","auto")
+        return theme_pref in ("dark","oled")or (theme_pref =="auto"and getattr (self ,"get_effective_is_dark",lambda :False )())
 
-class UiInteractionsMixin:
-    def _is_dark_theme(self):
-        theme_pref = self.config.get("theme", "auto")
-        return theme_pref in ("dark", "oled") or (theme_pref == "auto" and getattr(self, "get_effective_is_dark", lambda: False)())
-
-    def verify_application_version(self):
-        if getattr(self, "_eula_active", False):
-            QTimer.singleShot(300, self.verify_application_version)
+    def verify_application_version (self ):
+        if getattr (self ,"_eula_active",False ):
+            QTimer .singleShot (300 ,self .verify_application_version )
             return
 
-        status = self.config.get("_version_status")
-        saved_version = self.config.get("_old_version", "0.0.0")
+        status =self .config .get ("_version_status")
+        saved_version =self .config .get ("_old_version","0.0.0")
 
-        if not status:
+        if not status :
+            if not getattr (sys ,"frozen",False ):
+                QTimer .singleShot (600 ,self .check_python_environment )
             return
 
-        if status == "downgrade":
-            dialog = QDialog(self)
-            dialog.setWindowModality(Qt.WindowModality.ApplicationModal)
-            dialog.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.CustomizeWindowHint | Qt.WindowType.WindowTitleHint)
-            dialog.setWindowTitle(self.T("msg_downgrade_title"))
+        if status =="downgrade":
+            dialog =QDialog (self )
+            dialog .setWindowModality (Qt .WindowModality .ApplicationModal )
+            dialog .setWindowFlags (Qt .WindowType .Dialog |Qt .WindowType .CustomizeWindowHint |Qt .WindowType .WindowTitleHint )
+            dialog .setWindowTitle (self .T ("msg_downgrade_title"))
 
-            try:
-                dialog.setWindowIcon(QIcon(self.get_svg_icon(TCD_MAIN_LOGO)))
-            except Exception:
+            try :
+                if hasattr (self ,"get_app_icon"):
+                    dialog .setWindowIcon (self .get_app_icon ())
+            except Exception :
                 pass
 
-            layout = QVBoxLayout(dialog)
-            layout.setContentsMargins(32, 28, 32, 24)
-            layout.setSpacing(24)
+            layout =QVBoxLayout (dialog )
+            layout .setContentsMargins (32 ,28 ,32 ,24 )
+            layout .setSpacing (24 )
 
-            lbl = QLabel(self.T("msg_downgrade_desc").format(app_version=APP_VERSION, saved_version=saved_version))
-            lbl.setTextFormat(Qt.TextFormat.PlainText)
-            lbl.setStyleSheet("font-size: 10.5pt; line-height: 1.4;")
-            lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            layout.addWidget(lbl)
+            lbl =QLabel (self .T ("msg_downgrade_desc").format (app_version =APP_VERSION ,saved_version =saved_version ))
+            lbl .setTextFormat (Qt .TextFormat .PlainText )
+            lbl .setStyleSheet ("font-size: 10.5pt; line-height: 1.4;")
+            lbl .setAlignment (Qt .AlignmentFlag .AlignCenter )
+            layout .addWidget (lbl )
 
-            btn_layout = QHBoxLayout()
-            btn_layout.addStretch()
-            btn_force = QPushButton(self.T("btn_force_launch"))
-            btn_reset = QPushButton(self.T("btn_reset_config"))
-            btn_exit = QPushButton(self.T("btn_exit"))
+            btn_layout =QHBoxLayout ()
+            btn_layout .addStretch ()
+            btn_force =QPushButton (self .T ("btn_force_launch"))
+            btn_reset =QPushButton (self .T ("btn_reset_config"))
+            btn_exit =QPushButton (self .T ("btn_exit"))
 
-            for b in (btn_force, btn_reset, btn_exit):
-                b.setCursor(Qt.CursorShape.PointingHandCursor)
-                b.setStyleSheet("padding: 6px 16px; font-weight: bold;")
-                btn_layout.addWidget(b)
-            btn_layout.addStretch()
-            layout.addLayout(btn_layout)
-            layout.setSizeConstraint(QVBoxLayout.SizeConstraint.SetFixedSize)
+            for b in (btn_force ,btn_reset ,btn_exit ):
+                b .setCursor (Qt .CursorShape .PointingHandCursor )
+                b .setStyleSheet ("padding: 6px 16px; font-weight: bold;")
+                btn_layout .addWidget (b )
+            btn_layout .addStretch ()
+            layout .addLayout (btn_layout )
+            layout .setSizeConstraint (QVBoxLayout .SizeConstraint .SetFixedSize )
 
-            choice = {"action": "exit"}
-            btn_force.clicked.connect(lambda: (choice.update({"action": "launch"}), dialog.accept()))
-            btn_reset.clicked.connect(lambda: (choice.update({"action": "reset"}), dialog.accept()))
-            btn_exit.clicked.connect(lambda: (choice.update({"action": "exit"}), dialog.reject()))
+            choice ={"action":"exit"}
+            btn_force .clicked .connect (lambda :(choice .update ({"action":"launch"}),dialog .accept ()))
+            btn_reset .clicked .connect (lambda :(choice .update ({"action":"reset"}),dialog .accept ()))
+            btn_exit .clicked .connect (lambda :(choice .update ({"action":"exit"}),dialog .reject ()))
 
-            dialog.exec()
+            dialog .exec ()
 
-            if choice["action"] == "exit":
-                sys.exit(0)
-            elif choice["action"] == "reset":
-                try:
-                    if os.path.exists(CONFIG_FILE) and os.access(CONFIG_FILE, os.W_OK):
-                        os.remove(CONFIG_FILE)
-                    if os.path.exists(EULA_FILE) and os.access(EULA_FILE, os.W_OK):
-                        os.remove(EULA_FILE)
-                except Exception:
+            if choice ["action"]=="exit":
+                sys .exit (0 )
+            elif choice ["action"]=="reset":
+                try :
+                    if os .path .exists (CONFIG_FILE )and os .access (CONFIG_FILE ,os .W_OK ):
+                        os .remove (CONFIG_FILE )
+                    if os .path .exists (EULA_FILE )and os .access (EULA_FILE ,os .W_OK ):
+                        os .remove (EULA_FILE )
+                except Exception :
                     pass
-                self.execute_restart()
-            else:
-                self.config.pop("_version_status", None)
-                self.config.pop("_old_version", None)
+                self .execute_restart ()
+            else :
+                self .config .pop ("_version_status",None )
+                self .config .pop ("_old_version",None )
 
-        elif status == "upgrade":
-            dialog = QDialog(self)
-            dialog.setWindowModality(Qt.WindowModality.ApplicationModal)
-            dialog.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.CustomizeWindowHint | Qt.WindowType.WindowTitleHint)
-            dialog.setWindowTitle(self.T("msg_upgrade_title"))
+        elif status =="upgrade":
+            dialog =QDialog (self )
+            dialog .setWindowModality (Qt .WindowModality .ApplicationModal )
+            dialog .setWindowFlags (Qt .WindowType .Dialog |Qt .WindowType .CustomizeWindowHint |Qt .WindowType .WindowTitleHint )
+            dialog .setWindowTitle (self .T ("msg_upgrade_title"))
 
-            try:
-                dialog.setWindowIcon(QIcon(self.get_svg_icon(TCD_MAIN_LOGO)))
-            except Exception:
+            try :
+                if hasattr (self ,"get_app_icon"):
+                    dialog .setWindowIcon (self .get_app_icon ())
+            except Exception :
                 pass
 
-            layout = QVBoxLayout(dialog)
-            layout.setContentsMargins(32, 28, 32, 24)
-            layout.setSpacing(24)
+            layout =QVBoxLayout (dialog )
+            layout .setContentsMargins (32 ,28 ,32 ,24 )
+            layout .setSpacing (24 )
 
-            lbl = QLabel(self.T("msg_upgrade_desc").format(app_version=APP_VERSION, saved_version=saved_version))
-            lbl.setTextFormat(Qt.TextFormat.PlainText)
-            lbl.setStyleSheet("font-size: 10.5pt; line-height: 1.4;")
-            lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            layout.addWidget(lbl)
+            lbl =QLabel (self .T ("msg_upgrade_desc").format (app_version =APP_VERSION ,saved_version =saved_version ))
+            lbl .setTextFormat (Qt .TextFormat .PlainText )
+            lbl .setStyleSheet ("font-size: 10.5pt; line-height: 1.4;")
+            lbl .setAlignment (Qt .AlignmentFlag .AlignCenter )
+            layout .addWidget (lbl )
 
-            btn_layout = QHBoxLayout()
-            btn_layout.addStretch()
-            btn_ok = QPushButton(self.T("btn_great"))
-            btn_ok.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn_ok.setStyleSheet("padding: 6px 24px; font-weight: bold;")
-            btn_ok.clicked.connect(dialog.accept)
-            btn_layout.addWidget(btn_ok)
-            btn_layout.addStretch()
-            layout.addLayout(btn_layout)
-            layout.setSizeConstraint(QVBoxLayout.SizeConstraint.SetFixedSize)
+            btn_layout =QHBoxLayout ()
+            btn_layout .addStretch ()
+            btn_ok =QPushButton (self .T ("btn_great"))
+            btn_ok .setCursor (Qt .CursorShape .PointingHandCursor )
+            btn_ok .setStyleSheet ("padding: 6px 24px; font-weight: bold;")
+            btn_ok .clicked .connect (dialog .accept )
+            btn_layout .addWidget (btn_ok )
+            btn_layout .addStretch ()
+            layout .addLayout (btn_layout )
+            layout .setSizeConstraint (QVBoxLayout .SizeConstraint .SetFixedSize )
 
-            dialog.exec()
+            dialog .exec ()
 
-            self.config.pop("_version_status", None)
-            self.config.pop("_old_version", None)
+            self .config .pop ("_version_status",None )
+            self .config .pop ("_old_version",None )
 
-    def update_update_spinner(self):
-        if hasattr(self, "lbl_update_spinner") and getattr(self, "spinner_frames", None):
-            self.spinner_idx = (self.spinner_idx + 1) % len(self.spinner_frames)
-            self.lbl_update_spinner.setText(self.spinner_frames[self.spinner_idx])
+        if not getattr (sys ,"frozen",False ):
+            QTimer .singleShot (600 ,self .check_python_environment )
 
-    def manual_check_updates(self, *args, **kwargs):
-        try:
-            from .custom_widgets import launch_updater
-            try:
-                launch_updater(self, getattr(self, "T", None))
-            except TypeError:
-                try:
-                    launch_updater(self)
-                except TypeError:
-                    launch_updater()
-        except Exception as e:
-            if hasattr(self, "console_write"):
-                self.console_write(f"[ERROR] Unable to launch the updater: {e}\n")
-
-    def on_unlimited_console_toggled(self, checked):
-        if getattr(self, "_is_loading_ui", False):
+    def check_python_environment (self ):
+        if getattr (sys ,"frozen",False )or getattr (self ,"_python_checked",False ):
             return
-        self.config["unlimited_console"] = bool(checked)
-        if hasattr(self, "console"):
-            self.console.setMaximumBlockCount(0 if checked else 1000)
-        self.trigger_auto_save()
+        self ._python_checked =True
+        self ._python_dialog_open =True
+        try :
+            self ._check_python_environment_impl ()
+        finally :
+            self ._python_dialog_open =False
 
-    def get_svg_icon(self, svg_bytes):
-        if not svg_bytes:
-            svg_bytes = TCD_MAIN_LOGO
+    def _check_python_environment_impl (self ):
 
-        is_dark = self._is_dark_theme()
-        cache_key = (svg_bytes, is_dark)
-        if cache_key in _SVG_CACHE:
-            return _SVG_CACHE[cache_key]
+        cur_ver =sys .version_info
+        v_str =f"{cur_ver .major }.{cur_ver .minor }.{cur_ver .micro }"
 
-        if hasattr(self, "_get_cached_icon"):
-            _, pm = self._get_cached_icon(svg_bytes, is_dark)
-            if not pm.isNull():
-                _SVG_CACHE[cache_key] = pm
-                return pm
-
-        color = b"#FFFFFF" if is_dark else b"#333333"
-        colored_svg = svg_bytes.replace(b"currentColor", color)
-        pixmap = QPixmap()
-        pixmap.loadFromData(QByteArray(colored_svg), "SVG")
-        _SVG_CACHE[cache_key] = pixmap
-        return pixmap
-
-    def refresh_dynamic_icons(self):
-        self._update_combo_box_icons()
-
-        modes = ("NX", "CTR", "CAFE", "WELCOME")
-        idx = self.console_selector.currentIndex() if hasattr(self, "console_selector") else -1
-        active_console = modes[idx] if 0 <= idx < len(modes) else self.config.get("console_mode", "WELCOME")
-
-        is_dark = self._is_dark_theme()
-
-        if sys.platform != "darwin":
-            if active_console == "NX":
-                self.setWindowIcon(QIcon(self.get_svg_icon(NX_LOGO_SVG)))
-            elif active_console == "CAFE":
-                self.setWindowIcon(QIcon(self.get_svg_icon(CAFE_LOGO_SVG)))
-            elif active_console == "CTR":
-                self.setWindowIcon(QIcon(self.get_svg_icon(CTR_LOGO_WHITE_SVG if is_dark else CTR_LOGO_BLACK_SVG)))
-            else:
-                self.setWindowIcon(QIcon(self.get_svg_icon(TCD_MAIN_LOGO)))
-
-        if hasattr(self, "volume_slider") and hasattr(self, "lbl_vol_icon"):
-            self._update_vol_icon(self.volume_slider.value())
-
-        if hasattr(self, "slider_welcome_vol") and hasattr(self, "lbl_welcome_vol_icon"):
-            val = self.slider_welcome_vol.value()
-            svg = VOL_MUTE_SVG if val == 0 else (VOL_LOW_SVG if val < 50 else VOL_HIGH_SVG)
-            cache_key = (svg, is_dark, 20, 20)
-            if cache_key in _VOL_CACHE:
-                pixmap = _VOL_CACHE[cache_key]
-            else:
-                pixmap = self.get_svg_icon(svg).scaled(
-                    20, 20, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
-                )
-                _VOL_CACHE[cache_key] = pixmap
-            self.lbl_welcome_vol_icon.setPixmap(pixmap)
-
-        if hasattr(self, "btn_tab_restart"):
-            self.btn_tab_restart.setIcon(QIcon(self.get_svg_icon(RESTART_SVG)))
-
-        if hasattr(self, "btn_welcome_ctr"):
-            ctr_svg = CTR_LOGO_WHITE_SVG if is_dark else CTR_LOGO_BLACK_SVG
-            self.btn_welcome_ctr.setIcon(QIcon(self.get_svg_icon(ctr_svg)))
-
-    def _update_combo_box_icons(self):
-        if hasattr(self, "console_selector"):
-            is_dark = self._is_dark_theme()
-            ctr_svg = CTR_LOGO_WHITE_SVG if is_dark else CTR_LOGO_CLEAN_SVG
-            self.console_selector.blockSignals(True)
-            if hasattr(self, "_set_selector_item_icon"):
-                self._set_selector_item_icon(0, QIcon(self.get_svg_icon(NX_LOGO_SVG)))
-                self._set_selector_item_icon(1, QIcon(self.get_svg_icon(ctr_svg)))
-                self._set_selector_item_icon(2, QIcon(self.get_svg_icon(CAFE_LOGO_SVG)))
-            elif hasattr(self.console_selector, "setItemIcon"):
-                self.console_selector.setItemIcon(0, QIcon(self.get_svg_icon(NX_LOGO_SVG)))
-                self.console_selector.setItemIcon(1, QIcon(self.get_svg_icon(ctr_svg)))
-                self.console_selector.setItemIcon(2, QIcon(self.get_svg_icon(CAFE_LOGO_SVG)))
-            self.console_selector.blockSignals(False)
-
-    def _update_vol_icon(self, value=None):
-        if not hasattr(self, "lbl_vol_icon"):
+        if cur_ver [:2 ]>TESTED_PYTHON :
+            box =QMessageBox (self )
+            if hasattr (self ,"get_app_icon"):
+                box .setWindowIcon (self .get_app_icon ())
+            box .setIcon (QMessageBox .Icon .Warning )
+            box .setWindowTitle (self .T ("msg_py_version_title"))
+            box .setText (self .T ("msg_py_untested").format (current_version =v_str ,tested_version ="%d.%d"%TESTED_PYTHON ))
+            box .addButton (self .T ("btn_ok"),QMessageBox .ButtonRole .AcceptRole )
+            box .exec ()
             return
-        if value is None:
-            value = self.volume_slider.value() if hasattr(self, "volume_slider") else int(self.config.get("volume", 50))
-        svg = VOL_MUTE_SVG if value == 0 else (VOL_LOW_SVG if value < 50 else VOL_HIGH_SVG)
-        is_dark = self._is_dark_theme()
 
-        cache_key = (svg, is_dark, 18, 18)
-        if cache_key in _VOL_CACHE:
-            pixmap = _VOL_CACHE[cache_key]
-        else:
-            pixmap = self.get_svg_icon(svg).scaled(
-                18, 18, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+        if cur_ver [:2 ]==TESTED_PYTHON :
+            return
+        if self .config .get ("ignore_python_upgrade_notice",False ):
+            return
+
+        dialog =QDialog (self )
+        dialog .setWindowModality (Qt .WindowModality .ApplicationModal )
+        dialog .setWindowFlags (Qt .WindowType .Dialog |Qt .WindowType .CustomizeWindowHint |Qt .WindowType .WindowTitleHint )
+        dialog .setWindowTitle (self .T ("msg_py_version_title"))
+
+        try :
+            if hasattr (self ,"get_app_icon"):
+                dialog .setWindowIcon (self .get_app_icon ())
+        except Exception :
+            pass
+
+        layout =QVBoxLayout (dialog )
+        layout .setContentsMargins (32 ,28 ,32 ,24 )
+        layout .setSpacing (20 )
+
+        lbl =QLabel (self .T ("msg_py_version_notice").format (current_version =v_str ))
+        lbl .setTextFormat (Qt .TextFormat .PlainText )
+        lbl .setWordWrap (True )
+        lbl .setStyleSheet ("font-size: 10pt; line-height: 1.4;")
+        layout .addWidget (lbl )
+
+        chk_keep_old =QCheckBox (self .T ("chk_py_keep_old").format (version ="%d.%d"%cur_ver [:2 ]))
+        chk_keep_old .setChecked (True )
+        chk_keep_old .setCursor (Qt .CursorShape .PointingHandCursor )
+        layout .addWidget (chk_keep_old )
+
+        chk_dont_ask =QCheckBox (self .T ("chk_py_dont_ask"))
+        chk_dont_ask .setCursor (Qt .CursorShape .PointingHandCursor )
+        layout .addWidget (chk_dont_ask )
+
+        lbl_uac =QLabel (self .T ("lbl_py_uac_notice"if sys .platform =="win32"else "lbl_py_admin_notice"))
+        lbl_uac .setTextFormat (Qt .TextFormat .PlainText )
+        lbl_uac .setWordWrap (True )
+        lbl_uac .setStyleSheet ("font-size: 8.5pt; color: #888888; font-style: italic;")
+        layout .addWidget (lbl_uac )
+
+        btn_layout =QHBoxLayout ()
+        btn_layout .addStretch ()
+
+        btn_auto =QPushButton (self .T ("btn_py_update_auto"))
+        btn_manual =QPushButton (self .T ("btn_py_update_manual"))
+        btn_continue =QPushButton (self .T ("btn_py_continue"))
+
+        for b in (btn_continue ,btn_manual ,btn_auto ):
+            b .setCursor (Qt .CursorShape .PointingHandCursor )
+            b .setStyleSheet ("padding: 6px 16px; font-weight: bold;")
+            btn_layout .addWidget (b )
+
+        btn_layout .addStretch ()
+        layout .addLayout (btn_layout )
+        layout .setSizeConstraint (QVBoxLayout .SizeConstraint .SetFixedSize )
+
+        def _on_continue ():
+            if chk_dont_ask .isChecked ():
+                self .config ["ignore_python_upgrade_notice"]=True
+                save_config (self .config )
+            dialog .accept ()
+
+        def _on_manual ():
+            if chk_dont_ask .isChecked ():
+                self .config ["ignore_python_upgrade_notice"]=True
+                save_config (self .config )
+            dialog .accept ()
+            QDesktopServices .openUrl (QUrl (self ._resolve_latest_python_315_url ()))
+
+        def _on_auto ():
+            if chk_dont_ask .isChecked ():
+                self .config ["ignore_python_upgrade_notice"]=True
+                save_config (self .config )
+            keep_old_version =chk_keep_old .isChecked ()
+            dialog .accept ()
+            self ._launch_auto_python_install (keep_old =keep_old_version )
+
+        btn_continue .clicked .connect (_on_continue )
+        btn_manual .clicked .connect (_on_manual )
+        btn_auto .clicked .connect (_on_auto )
+
+        def _bring_to_front ():
+            dialog .raise_ ()
+            dialog .activateWindow ()
+
+        QTimer .singleShot (0 ,_bring_to_front )
+        dialog .exec ()
+
+    def _resolve_latest_python_315_url (self ):
+        fallback ="https://www.python.org/downloads/"
+        base ="https://www.python.org/ftp/python/"
+        try :
+            with urlopen_safe (base ,timeout =4 ,user_initiated =True )as resp :
+                html =resp .read (262144 ).decode ("utf-8","ignore")
+            versions =sorted (
+            set (re .findall (r'href=["\']?(3\.15\.\d+)/',html )),
+            key =lambda s :tuple (int (p )for p in s .split (".")),
+            reverse =True ,
             )
-            _VOL_CACHE[cache_key] = pixmap
+            for v in versions :
+                if sys .platform =="win32":
+                    probe =f"{base }{v }/python-{v }-amd64.exe"
+                elif sys .platform =="darwin":
+                    probe =f"{base }{v }/python-{v }-macos11.pkg"
+                else :
+                    probe =f"{base }{v }/Python-{v }.tar.xz"
+                try :
+                    req =urllib .request .Request (probe ,method ="HEAD")
+                    with urlopen_safe (req ,timeout =4 ,user_initiated =True )as head_resp :
+                        if getattr (head_resp ,"status",200 )<400 :
+                            return f"https://www.python.org/downloads/release/python-{v .replace ('.','')}/"
+                except Exception :
+                    continue
+        except Exception :
+            pass
+        return fallback
 
-        self.lbl_vol_icon.setPixmap(pixmap)
+    def _launch_auto_python_install (self ,keep_old =True ):
+        try :
+            base_dir =os .path .dirname (os .path .dirname (os .path .abspath (__file__ )))
 
-    def on_volume_changed(self, value):
-        if hasattr(self, "audio"):
-            self.audio.set_global_volume(value)
-        self._update_vol_icon(value)
-        self.config["volume"] = value
-
-        if getattr(self, "_is_loading_ui", False):
-            return
-
-        if not hasattr(self, "_vol_save_timer"):
-            self._vol_save_timer = QTimer(self)
-            self._vol_save_timer.setSingleShot(True)
-            self._vol_save_timer.timeout.connect(lambda: save_config(self.config))
-
-        self._vol_save_timer.start(1500)
-
-    def _play_volume_test_sound(self):
-        if hasattr(self, "audio") and hasattr(self.audio, "play_test_sound"):
-            if hasattr(self, "volume_slider") and self.volume_slider.value() > 0:
-                self.audio.play_test_sound()
-
-    def finish_welcome_setup(self, console_index):
-        if getattr(self, "_is_finishing_welcome", False):
-            return
-        self._is_finishing_welcome = True
-
-        console_names = ("NX", "CTR", "CAFE")
-        if not (0 <= console_index < len(console_names)):
-            self._is_finishing_welcome = False
-            return
-        chosen_console = console_names[console_index]
-
-        if hasattr(self, "audio"):
-            self.audio.stop_all()
-            self.audio.play_console_click(chosen_console)
-
-        adv = self.chk_welcome_adv.isChecked() if hasattr(self, "chk_welcome_adv") else False
-        logs = self.chk_welcome_logs.isChecked() if hasattr(self, "chk_welcome_logs") else False
-
-        self.config["advanced_mode"] = adv
-        self.config["advanced_logs"] = logs
-        self.config["first_launch"] = False
-        self.config["console_mode"] = chosen_console
-
-        if hasattr(self, "chk_adv_mode"):
-            self.chk_adv_mode.blockSignals(True)
-            self.chk_adv_mode.setChecked(adv)
-            self.chk_adv_mode.blockSignals(False)
-        if hasattr(self, "chk_adv_logs"):
-            self.chk_adv_logs.blockSignals(True)
-            self.chk_adv_logs.setChecked(logs)
-            self.chk_adv_logs.blockSignals(False)
-
-        welcome_buttons = (
-            getattr(self, "btn_welcome_nx", None),
-            getattr(self, "btn_welcome_ctr", None),
-            getattr(self, "btn_welcome_cafe", None)
-        )
-        for btn in welcome_buttons:
-            if btn:
-                btn.setEnabled(False)
-
-        theme_pref = self.config.get("theme", "auto")
-        bg_color = "#F8F9FA"
-        if theme_pref == "oled":
-            bg_color = "#000000"
-        elif theme_pref == "dark" or (theme_pref == "auto" and getattr(self, "get_effective_is_dark", lambda: False)()):
-            bg_color = "#3C3C44"
-
-        central = self.centralWidget() if hasattr(self, "centralWidget") and self.centralWidget() else self
-        overlay = QWidget(central)
-        overlay.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        overlay.setStyleSheet(f"background-color: {bg_color};")
-        overlay.setGeometry(central.rect())
-        overlay.raise_()
-
-        overlay_opacity = QGraphicsOpacityEffect(overlay)
-        overlay.setGraphicsEffect(overlay_opacity)
-        overlay_opacity.setOpacity(0.0)
-        overlay.show()
-
-        self._welcome_anims = []
-
-        anim_in = QPropertyAnimation(overlay_opacity, b"opacity", self)
-        anim_in.setDuration(220)
-        anim_in.setStartValue(0.0)
-        anim_in.setEndValue(1.0)
-        anim_in.setEasingCurve(QEasingCurve.Type.InOutQuad)
-        self._welcome_anims.append((overlay_opacity, anim_in))
-
-        def on_fade_in_complete():
-            self.current_console = chosen_console
-
-            if hasattr(self, "header_widget"):
-                self.header_widget.setVisible(True)
-            if hasattr(self, "nav_wrapper"):
-                self.nav_wrapper.setVisible(True)
-            if hasattr(self, "bottom_widget"):
-                self.bottom_widget.setVisible(True)
-
-            if hasattr(self, "console_selector"):
-                self.console_selector.blockSignals(True)
-                self.console_selector.setCurrentIndex(console_index)
-                self.console_selector.blockSignals(False)
-
-            if hasattr(self, "sync_nav_buttons"):
-                self.sync_nav_buttons(0)
-
-            if hasattr(self, "input_output"):
-                self.input_output.blockSignals(True)
-                new_out = self.config.get(f"output_dir_{chosen_console.lower()}", "")
-                self.input_output.setText(new_out)
-                self.config["output_dir"] = new_out
-                self.input_output.blockSignals(False)
-
-            save_config(self.config)
-
-            self.tabs.setCurrentIndex(0)
-            if hasattr(self, "clear_console_output"):
-                self.clear_console_output()
-
-            if hasattr(self, "apply_visual_settings"):
-                self.apply_visual_settings()
-            if hasattr(self, "apply_console_theme_colors"):
-                self.apply_console_theme_colors()
-            if hasattr(self, "refresh_dynamic_icons"):
-                self.refresh_dynamic_icons()
-            if hasattr(self, "retranslate_ui"):
-                self.retranslate_ui()
-            if hasattr(self, "update_dynamic_ui"):
-                self.update_dynamic_ui()
-            if hasattr(self, "update_manual_input_context"):
-                self.update_manual_input_context()
-            if hasattr(self, "_update_settings_ui"):
-                self._update_settings_ui()
-
-            if hasattr(self, "audio"):
-                self.audio.play_boot(chosen_console)
-
-            anim_out = QPropertyAnimation(overlay_opacity, b"opacity", self)
-            anim_out.setDuration(220)
-            anim_out.setStartValue(1.0)
-            anim_out.setEndValue(0.0)
-            anim_out.setEasingCurve(QEasingCurve.Type.OutQuad)
-            self._welcome_anims.append((overlay_opacity, anim_out))
-
-            def on_fade_out_complete():
-                overlay.deleteLater()
-                self._welcome_anims.clear()
-                self._is_finishing_welcome = False
-
-                for btn in welcome_buttons:
-                    if btn:
-                        btn.setEnabled(True)
-
-                if hasattr(self, "console_selector"):
-                    self.console_selector.setEnabled(True)
-                if hasattr(self, "btn_tab_dl"):
-                    self.btn_tab_dl.setEnabled(True)
-                if hasattr(self, "btn_tab_cfg"):
-                    self.btn_tab_cfg.setEnabled(True)
-                if hasattr(self, "btn_tab_credits"):
-                    self.btn_tab_credits.setEnabled(True)
-
-            anim_out.finished.connect(on_fade_out_complete)
-            anim_out.start()
-
-        anim_in.finished.connect(on_fade_in_complete)
-        anim_in.start()
-
-    def update_color_button(self):
-        if not hasattr(self, "btn_color"):
-            return
-
-        raw_color = str(getattr(self, "pending_color", self.config.get("accent_color", ""))).strip().lower()
-        default_colors = ("#c6a1fa", "#bc181a", "#4ebcff", "#7e57c2", "#c4a1ff", "#e60012", "#009ac7", "auto", "")
-
-        if not raw_color or raw_color in default_colors:
-            text_auto = self.T("btn_color_auto", "Auto")
-            self.btn_color.setText(text_auto)
-            self.btn_color.setStyleSheet("")
-        else:
-            display_hex = raw_color.upper()
-            c = QColor(display_hex)
-            luma = (0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()) / 255 if c.isValid() else 0
-            text_color = "#000000" if luma > 0.5 else "#FFFFFF"
-            self.btn_color.setText(display_hex)
-            self.btn_color.setStyleSheet(
-                f"background-color: {display_hex}; color: {text_color}; font-weight: bold; border: 1px solid #CED4DA; border-radius: 6px; padding: 6px 16px;"
-            )
-
-    def _step_spinner(self):
-        if hasattr(self, "lbl_dl_mode") and getattr(self, "spinner_frames", None):
-            frame = self.spinner_frames[self.spinner_idx % len(self.spinner_frames)]
-            self.lbl_dl_mode.setText(f" {frame} ")
-            self.spinner_idx += 1
-
-    def on_cafe_options_changed(self):
-        if getattr(self, "_is_loading_ui", False):
-            return
-        if hasattr(self, "radio_mlc"):
-            if self.radio_mlc.isChecked():
-                parts = ["MLC"]
-            elif self.radio_slc.isChecked():
-                parts = ["SLC"]
-            else:
-                parts = ["MLC", "SLC"]
-
-            if hasattr(self, "radio_usa") and self.radio_usa.isChecked():
-                reg = "USA"
-            elif hasattr(self, "radio_jpn") and self.radio_jpn.isChecked():
-                reg = "JPN"
-            else:
-                reg = "EUR"
-
-            self.config["cafe_partitions"] = parts
-            self.config["cafe_region"] = reg
-            self.trigger_auto_save()
-
-    def on_ctr_options_changed(self):
-        if getattr(self, "_is_loading_ui", False):
-            return
-        if hasattr(self, "radio_ctr_usa") and self.radio_ctr_usa.isChecked():
-            reg = "USA"
-        elif hasattr(self, "radio_ctr_jpn") and self.radio_ctr_jpn.isChecked():
-            reg = "JPN"
-        elif hasattr(self, "radio_ctr_aus") and self.radio_ctr_aus.isChecked():
-            reg = "AUS"
-        elif hasattr(self, "radio_ctr_kor") and self.radio_ctr_kor.isChecked():
-            reg = "KOR"
-        elif hasattr(self, "radio_ctr_chn") and self.radio_ctr_chn.isChecked():
-            reg = "CHN"
-        elif hasattr(self, "radio_ctr_twn") and self.radio_ctr_twn.isChecked():
-            reg = "TWN"
-        else:
-            reg = "EUR"
-
-        model = "NEW" if (hasattr(self, "radio_new_3ds") and self.radio_new_3ds.isChecked()) else "OLD"
-
-        self.config["ctr_region"] = reg
-        self.config["ctr_model"] = model
-        self.trigger_auto_save()
-
-    def _handle_nsp_toggle(self, checked):
-        if checked:
-            title = self.T("nsp_warning_title", "Warning!")
-            msg = self.T("nsp_warning_msg", "")
-
-            msg_box = QMessageBox(self)
-            msg_box.setWindowTitle(title)
-            msg_box.setText(msg)
-            msg_box.setIcon(QMessageBox.Icon.Warning)
-
-            btn_yes = msg_box.addButton(self.T("btn_yes", "Yes"), QMessageBox.ButtonRole.YesRole)
-            btn_no = msg_box.addButton(self.T("btn_no", "No"), QMessageBox.ButtonRole.NoRole)
-            msg_box.setDefaultButton(btn_no)
-
-            if hasattr(self, "get_app_icon"):
-                msg_box.setWindowIcon(self.get_app_icon())
-
-            msg_box.exec()
-
-            if msg_box.clickedButton() == btn_no:
-                if hasattr(self, "chk_build_nsp"):
-                    self.chk_build_nsp.blockSignals(True)
-                    self.chk_build_nsp.setChecked(False)
-                    self.chk_build_nsp.blockSignals(False)
-                if hasattr(self, "config"):
-                    self.config["build_nsp"] = False
+            if not check_path_permissions (base_dir ,check_writable =True ):
+                err_box =QMessageBox (self )
+                if hasattr (self ,"get_app_icon"):
+                    err_box .setWindowIcon (self .get_app_icon ())
+                err_box .setIcon (QMessageBox .Icon .Critical )
+                err_box .setWindowTitle (self .T ("msg_error_title"))
+                err_box .setText (self .T ("err_permission_denied").format (base_dir ))
+                err_box .addButton (self .T ("btn_ok"),QMessageBox .ButtonRole .AcceptRole )
+                err_box .exec ()
                 return
 
-        if hasattr(self, "config"):
-            self.config["build_nsp"] = bool(checked)
-        self.trigger_auto_save()
+            save_config (self .config )
 
-    def update_dynamic_ui(self, *args):
-        mode = getattr(self, "current_console", "NX")
-        is_nx = (mode == "NX")
-        is_ctr = (mode == "CTR")
-        is_cafe = (mode == "CAFE")
-        is_welcome = (mode == "WELCOME")
-        is_adv = self.chk_adv_mode.isChecked() if hasattr(self, "chk_adv_mode") else bool(self.config.get("advanced_mode", False))
+            script_args =[
+            "--updatepython",str (os .getpid ()),base_dir ,
+            "keep"if keep_old else "uninstall",
+            "%d.%d"%sys .version_info [:2 ],
+            ]
+            if not self ._start_upgrade_script (base_dir ,script_args ):
+                QDesktopServices .openUrl (QUrl (self ._resolve_latest_python_315_url ()))
+                return
 
-        if hasattr(self, "header_widget"):
-            self.header_widget.setVisible(not is_welcome)
-        if hasattr(self, "nav_wrapper"):
-            self.nav_wrapper.setVisible(not is_welcome)
-        if hasattr(self, "btn_tab_credits"):
-            self.btn_tab_credits.setVisible(not is_welcome)
-        if hasattr(self, "volume_slider") and self.volume_slider.parentWidget():
-            self.volume_slider.parentWidget().setVisible(not is_welcome)
+            self ._is_restarting =True
+            if hasattr (self ,"audio"):
+                self .audio .cleanup ()
+            if hasattr (self ,"perform_security_cleanup"):
+                self .perform_security_cleanup ()
+            if hasattr (self ,"app_lock")and self .app_lock .isLocked ():
+                self .app_lock .unlock ()
 
-        if hasattr(self, "chk_unlimited_console"):
-            self.chk_unlimited_console.setVisible(is_adv and not is_welcome)
+            self .hide ()
+            QApplication .processEvents ()
+            os ._exit (0 )
+        except Exception :
+            logging .getLogger ("TriCoreBoot").error ("Python upgrade could not be started",exc_info =True )
+            QDesktopServices .openUrl (QUrl (self ._resolve_latest_python_315_url ()))
 
-        if hasattr(self, "radio_latest") and hasattr(self, "radio_manual"):
-            if is_cafe or is_ctr or is_nx:
-                self.radio_latest.setVisible(True)
-                self.radio_manual.setVisible(is_adv)
-                if not is_adv and self.radio_manual.isChecked():
-                    self.radio_latest.setChecked(True)
-            else:
-                self.radio_latest.setVisible(False)
-                self.radio_manual.setVisible(False)
+    def _start_upgrade_script (self ,base_dir ,script_args ):
+        name ={"win32":"start.bat","darwin":"start.command"}.get (sys .platform ,"start.sh")
+        script =os .path .join (base_dir ,name )
+        if not os .path .exists (script ):
+            return False
 
-            is_manual = self.radio_manual.isChecked() and is_adv
+        if sys .platform =="win32":
+            subprocess .Popen (
+            ["cmd.exe","/c","start","",script ,*script_args ],
+            cwd =base_dir ,
+            creationflags =0x00000008 |0x00000200
+            )
+            return True
 
-            if hasattr(self, "manual_input_container"):
-                self.manual_input_container.setVisible((is_nx or is_cafe or is_ctr) and is_manual)
-            if hasattr(self, "input_manual"):
-                self.input_manual.setVisible((is_nx or is_cafe or is_ctr) and is_manual)
-            if hasattr(self, "lbl_manual_hint"):
-                self.lbl_manual_hint.setVisible((is_nx or is_cafe or is_ctr) and is_manual)
-            if hasattr(self, "lbl_datfile_link"):
-                self.lbl_datfile_link.setVisible((is_nx or is_cafe or is_ctr) and is_manual)
+        os .chmod (script ,0o755 )
 
-        if hasattr(self, "radio_list"):
-            show_list = bool(is_nx and is_adv)
-            self.radio_list.setVisible(show_list)
-            if not show_list:
-                if hasattr(self, "list_input_container"):
-                    self.list_input_container.setVisible(False)
-                if self.radio_list.isChecked():
-                    self.radio_latest.setChecked(True)
-            else:
-                if hasattr(self, "list_input_container"):
-                    self.list_input_container.setVisible(self.radio_list.isChecked())
+        if sys .platform =="darwin":
+            command =shlex .join ([script ,*script_args ])
+            quoted =command .replace ("\\","\\\\").replace ('"','\\"')
+            result =subprocess .run (
+            ["osascript",
+            "-e",f'tell application "Terminal" to do script "{quoted }"',
+            "-e",'tell application "Terminal" to activate'],
+            stdout =subprocess .DEVNULL ,stderr =subprocess .DEVNULL ,timeout =120
+            )
+            return result .returncode ==0
 
-        if hasattr(self, "page_target_cafe"):
-            self.page_target_cafe.setVisible(is_cafe)
-            is_cafe_manual = (is_cafe and hasattr(self, "radio_manual") and self.radio_manual.isChecked() and is_adv)
+        for term ,flag in (
+        ("x-terminal-emulator","-e"),
+        ("gnome-terminal","--"),
+        ("konsole","-e"),
+        ("xfce4-terminal","-x"),
+        ("xterm","-e"),
+        ):
+            if shutil .which (term ):
+                subprocess .Popen ([term ,flag ,script ,*script_args ],cwd =base_dir ,start_new_session =True )
+                return True
+        subprocess .Popen ([script ,*script_args ],cwd =base_dir ,start_new_session =True )
+        return True
 
-            if hasattr(self, "lbl_manual_hint_cafe"):
-                self.lbl_manual_hint_cafe.setVisible(False)
-            if hasattr(self, "frame_warn_cafe"):
-                was_warn_vis = self.frame_warn_cafe.isVisible()
-                self.frame_warn_cafe.setVisible(is_cafe_manual)
-                if is_cafe_manual and not was_warn_vis and hasattr(self, "animate_widget_fade"):
-                    self.animate_widget_fade(self.frame_warn_cafe)
+    def update_update_spinner (self ):
+        if hasattr (self ,"lbl_update_spinner")and getattr (self ,"spinner_frames",None ):
+            self .spinner_idx =(self .spinner_idx +1 )%len (self .spinner_frames )
+            self .lbl_update_spinner .setText (self .spinner_frames [self .spinner_idx ])
 
-            show_reg = is_cafe and not is_cafe_manual
-            if hasattr(self, "cafe_reg_container"):
-                was_reg_vis = self.cafe_reg_container.isVisible()
-                self.cafe_reg_container.setVisible(show_reg)
-                if show_reg and not was_reg_vis and hasattr(self, "animate_widget_fade"):
-                    self.animate_widget_fade(self.cafe_reg_container)
+    def on_unlimited_console_toggled (self ,checked ):
+        if getattr (self ,"_is_loading_ui",False ):
+            return
+        self .config ["unlimited_console"]=bool (checked )
+        if hasattr (self ,"console"):
+            self .console .setMaximumBlockCount (0 if checked else 1000 )
+        self .trigger_auto_save ()
 
-        if hasattr(self, "page_target_ctr"):
-            self.page_target_ctr.setVisible(is_ctr)
-            if hasattr(self, "ctr_reg_container"):
-                self.ctr_reg_container.setVisible(is_ctr)
+    def get_svg_icon (self ,svg_bytes ):
+        if not svg_bytes :
+            svg_bytes =TCD_MAIN_LOGO
 
-        for setting in ("hactool", "keys", "prodinfo"):
-            if hasattr(self, "labels_config") and setting in self.labels_config:
-                self.labels_config[setting].setVisible(is_nx)
-            if hasattr(self, f"input_{setting}"):
-                getattr(self, f"input_{setting}").setVisible(is_nx)
-            if hasattr(self, f"btn_browse_{setting}"):
-                getattr(self, f"btn_browse_{setting}").setVisible(is_nx)
+        is_dark =self ._is_dark_theme ()
+        dpr_key =round (self ._current_dpr (),2 )if hasattr (self ,"_current_dpr")else 1.0
+        cache_key =(svg_bytes ,is_dark ,dpr_key )
+        if cache_key in _SVG_CACHE :
+            return _SVG_CACHE [cache_key ]
 
-        if hasattr(self, "btn_auto_hactool"):
-            self.btn_auto_hactool.setVisible(is_nx)
+        if hasattr (self ,"_get_cached_icon"):
+            _ ,pm =self ._get_cached_icon (svg_bytes ,is_dark )
+            if not pm .isNull ():
+                _SVG_CACHE [cache_key ]=pm
+                return pm
 
-        if hasattr(self, "lbl_otp"):
-            self.lbl_otp.setVisible(is_cafe)
-        if hasattr(self, "input_otp"):
-            self.input_otp.setVisible(is_cafe)
-        if hasattr(self, "btn_browse_otp"):
-            self.btn_browse_otp.setVisible(is_cafe)
+        color =b"#FFFFFF"if is_dark else b"#333333"
+        colored_svg =svg_bytes .replace (b"currentColor",color )
+        pixmap =QPixmap ()
+        pixmap .loadFromData (QByteArray (colored_svg ),"SVG")
+        _SVG_CACHE [cache_key ]=pixmap
+        return pixmap
 
-        if hasattr(self, "lbl_boot9"):
-            self.lbl_boot9.setVisible(is_ctr)
-        if hasattr(self, "input_boot9"):
-            self.input_boot9.setVisible(is_ctr)
-        if hasattr(self, "btn_browse_boot9"):
-            self.btn_browse_boot9.setVisible(is_ctr)
+    def get_svg_pixmap (self ,svg_bytes ,w ,h =None ):
+        if not svg_bytes :
+            svg_bytes =TCD_MAIN_LOGO
+        if h is None :
+            h =w
+        is_dark =self ._is_dark_theme ()
+        dpr =self ._current_dpr ()if hasattr (self ,"_current_dpr")else 1.0
+        cache_key =(svg_bytes ,is_dark ,int (w ),int (h ),round (dpr ,2 ))
+        if cache_key in _VOL_CACHE :
+            return _VOL_CACHE [cache_key ]
+        color =b"#FFFFFF"if is_dark else b"#333333"
+        colored_svg =svg_bytes .replace (b"currentColor",color )
+        if hasattr (self ,"_render_svg_pixmap"):
+            pm ,ok =self ._render_svg_pixmap (colored_svg ,int (w ),int (h ),exact_size =True )
+            if ok and not pm .isNull ():
+                _VOL_CACHE [cache_key ]=pm
+                return pm
+        pm =self .get_svg_icon (svg_bytes )
+        pw =max (1 ,int (round (w *dpr )))
+        ph =max (1 ,int (round (h *dpr )))
+        scaled =pm .scaled (pw ,ph ,Qt .AspectRatioMode .KeepAspectRatio ,Qt .TransformationMode .SmoothTransformation )
+        scaled .setDevicePixelRatio (dpr )
+        _VOL_CACHE [cache_key ]=scaled
+        return scaled
 
-        if hasattr(self, "btn_update"):
-            self.btn_update.setText(self.T("btn_update"))
+    def refresh_dynamic_icons (self ):
+        if getattr (self ,"_light_console_switch",False ):
+            return
+        self ._update_combo_box_icons ()
 
-        self.refresh_dynamic_icons()
+        is_dark =self ._is_dark_theme ()
 
-        if hasattr(self, "chk_build_nsp"):
-            show_nsp = bool(is_adv and is_nx)
-            self.chk_build_nsp.setVisible(show_nsp)
+        if hasattr (self ,"get_app_icon"):
+            self .setWindowIcon (self .get_app_icon ())
 
-            if not show_nsp:
-                self.chk_build_nsp.blockSignals(True)
-                self.chk_build_nsp.setChecked(False)
-                self.chk_build_nsp.blockSignals(False)
-                if hasattr(self, "config"):
-                    self.config["build_nsp"] = False
+        if hasattr (self ,"volume_slider")and hasattr (self ,"lbl_vol_icon"):
+            self ._update_vol_icon (self .volume_slider .value ())
 
-    def set_ui_locked(self, locked):
-        self.btn_tab_cfg.setEnabled(not locked)
-        self.btn_tab_credits.setEnabled(not locked)
-        self.btn_tab_restart.setEnabled(not locked)
-        self.console_selector.setEnabled(not locked)
+        if hasattr (self ,"slider_welcome_vol")and hasattr (self ,"lbl_welcome_vol_icon"):
+            val =self .slider_welcome_vol .value ()
+            svg =VOL_MUTE_SVG if val ==0 else (VOL_LOW_SVG if val <50 else VOL_HIGH_SVG )
+            self .lbl_welcome_vol_icon .setPixmap (self .get_svg_pixmap (svg ,20 ,20 ))
+
+        if hasattr (self ,"btn_tab_restart"):
+            self .btn_tab_restart .setIcon (QIcon (self .get_svg_icon (RESTART_SVG )))
+
+        if hasattr (self ,"btn_welcome_ctr"):
+            ctr_svg =CTR_LOGO_WHITE_SVG if is_dark else CTR_LOGO_BLACK_SVG
+            self .btn_welcome_ctr .setIcon (QIcon (self .get_svg_icon (ctr_svg )))
+
+    def _update_combo_box_icons (self ):
+        if hasattr (self ,"console_selector"):
+            is_dark =self ._is_dark_theme ()
+            ctr_svg =CTR_LOGO_WHITE_SVG if is_dark else CTR_LOGO_CLEAN_SVG
+            self .console_selector .blockSignals (True )
+            if hasattr (self ,"_set_selector_item_icon"):
+                self ._set_selector_item_icon (0 ,QIcon (self .get_svg_icon (NX_LOGO_SVG )))
+                self ._set_selector_item_icon (1 ,QIcon (self .get_svg_icon (ctr_svg )))
+                self ._set_selector_item_icon (2 ,QIcon (self .get_svg_icon (CAFE_LOGO_SVG )))
+            elif hasattr (self .console_selector ,"setItemIcon"):
+                self .console_selector .setItemIcon (0 ,QIcon (self .get_svg_icon (NX_LOGO_SVG )))
+                self .console_selector .setItemIcon (1 ,QIcon (self .get_svg_icon (ctr_svg )))
+                self .console_selector .setItemIcon (2 ,QIcon (self .get_svg_icon (CAFE_LOGO_SVG )))
+            self .console_selector .blockSignals (False )
+
+    def _update_vol_icon (self ,value =None ):
+        if not hasattr (self ,"lbl_vol_icon"):
+            return
+        if value is None :
+            value =self .volume_slider .value ()if hasattr (self ,"volume_slider")else int (self .config .get ("volume",50 ))
+        svg =VOL_MUTE_SVG if value ==0 else (VOL_LOW_SVG if value <50 else VOL_HIGH_SVG )
+        self .lbl_vol_icon .setPixmap (self .get_svg_pixmap (svg ,20 ,20 ))
+
+    def on_volume_changed (self ,value ):
+        if hasattr (self ,"audio"):
+            self .audio .set_global_volume (value )
+        self ._update_vol_icon (value )
+        self .config ["volume"]=value
+
+        if getattr (self ,"_is_loading_ui",False ):
+            return
+
+        if not hasattr (self ,"_vol_save_timer"):
+            self ._vol_save_timer =QTimer (self )
+            self ._vol_save_timer .setSingleShot (True )
+            self ._vol_save_timer .timeout .connect (lambda :save_config (self .config ))
+
+        self ._vol_save_timer .start (1500 )
+
+    def _play_volume_test_sound (self ):
+        if hasattr (self ,"audio")and hasattr (self .audio ,"play_test_sound"):
+            if hasattr (self ,"volume_slider")and self .volume_slider .value ()>0 :
+                self .audio .play_test_sound ()
+
+    def finish_welcome_setup (self ,console_index ):
+        if getattr (self ,"_is_finishing_welcome",False ):
+            return
+        self ._is_finishing_welcome =True
+
+        console_names =("NX","CTR","CAFE")
+        if not (0 <=console_index <len (console_names )):
+            self ._is_finishing_welcome =False
+            return
+        chosen_console =console_names [console_index ]
+
+        if hasattr (self ,"audio"):
+            self .audio .stop_all ()
+            self .audio .play_console_click (chosen_console )
+
+        adv =self .chk_welcome_adv .isChecked ()if hasattr (self ,"chk_welcome_adv")else False
+        logs =self .chk_welcome_logs .isChecked ()if hasattr (self ,"chk_welcome_logs")else False
+
+        self .config ["advanced_mode"]=adv
+        self .config ["advanced_logs"]=logs
+        self .config ["first_launch"]=False
+        self .config ["console_mode"]=chosen_console
+
+        if hasattr (self ,"chk_adv_mode"):
+            self .chk_adv_mode .blockSignals (True )
+            self .chk_adv_mode .setChecked (adv )
+            self .chk_adv_mode .blockSignals (False )
+        if hasattr (self ,"chk_adv_logs"):
+            self .chk_adv_logs .blockSignals (True )
+            self .chk_adv_logs .setChecked (logs )
+            self .chk_adv_logs .blockSignals (False )
+
+        welcome_buttons =(
+        getattr (self ,"btn_welcome_nx",None ),
+        getattr (self ,"btn_welcome_ctr",None ),
+        getattr (self ,"btn_welcome_cafe",None )
+        )
+        for btn in welcome_buttons :
+            if btn is not None and hasattr (btn ,"_clear_hover_overlay"):
+                btn ._clear_hover_overlay ()
+        clicked_btn =welcome_buttons [console_index ]if 0 <=console_index <len (welcome_buttons )else None
+        hero_card =None
+        hero_start =None
+        if clicked_btn is not None and clicked_btn .isVisible ():
+            hero_start =clicked_btn .mapTo (self ,QPoint (0 ,0 ))
+            hero_btn_sz =clicked_btn .size ()
+            sel_ref =getattr (self ,"console_selector",None )
+            init_w =sel_ref .width ()if (sel_ref is not None and sel_ref .width ()>0 )else max (200 ,hero_btn_sz .width ())
+            init_h =sel_ref .height ()if (sel_ref is not None and sel_ref .height ()>0 )else 42
+            hx =hero_start .x ()+(hero_btn_sz .width ()-init_w )//2
+            hy =hero_start .y ()+(hero_btn_sz .height ()-init_h )//2
+            hero_start =QPoint (hx ,hy )
+            hero_card =QPushButton (self )
+            hero_card .setAttribute (Qt .WidgetAttribute .WA_TransparentForMouseEvents )
+            hero_card .setFocusPolicy (Qt .FocusPolicy .NoFocus )
+            hero_card .setObjectName ("ConsoleSelector")
+            if sel_ref is not None :
+                hero_card .setFont (sel_ref .font ())
+                hero_card .setIconSize (sel_ref .iconSize ())
+            hero_card .setStyleSheet (
+            "QPushButton#ConsoleSelector { background-color: transparent; border: none; }"
+            )
+            hero_card .setText (" "+self .T (f"console_{chosen_console .lower ()}"))
+            hero_icon =clicked_btn .icon ()
+            if hero_icon and not hero_icon .isNull ():
+                hero_card .setIcon (hero_icon )
+            hero_card .setGeometry (hx ,hy ,init_w ,init_h )
+            hero_card .show ()
+            hero_card .raise_ ()
+
+        for btn in welcome_buttons :
+            if btn :
+                btn .setEnabled (False )
+
+        theme_pref =self .config .get ("theme","auto")
+        bg_color ="#F8F9FA"
+        if theme_pref =="oled":
+            bg_color ="#000000"
+        elif theme_pref =="dark"or (theme_pref =="auto"and getattr (self ,"get_effective_is_dark",lambda :False )()):
+            bg_color ="#3C3C44"
+
+        central =self .centralWidget ()if hasattr (self ,"centralWidget")and self .centralWidget ()else self
+        from .app_utils_dialogs import SolidFadeOverlay
+        overlay =SolidFadeOverlay (central ,bg_color )
+        overlay .setGeometry (central .rect ())
+        overlay .raise_ ()
+        overlay_opacity =overlay
+        overlay_opacity .setOpacity (0.0 )
+        overlay .show ()
+        if hero_card is not None :
+            hero_card .raise_ ()
+
+        from .app_utils_dialogs import run_tween ,_ease_in_out_quad ,_ease_out_cubic
+
+        def on_fade_in_complete ():
+            self .current_console =chosen_console
+
+            if hasattr (self ,"header_widget"):
+                self .header_widget .setVisible (True )
+            if hasattr (self ,"nav_wrapper"):
+                self .nav_wrapper .setVisible (True )
+            if hasattr (self ,"bottom_widget"):
+                self .bottom_widget .setVisible (True )
+
+            if hasattr (self ,"console_selector"):
+                self .console_selector .blockSignals (True )
+                self .console_selector .setCurrentIndex (console_index )
+                self .console_selector .blockSignals (False )
+
+            if hasattr (self ,"sync_nav_buttons"):
+                self .sync_nav_buttons (0 )
+
+            if hasattr (self ,"input_output"):
+                self .input_output .blockSignals (True )
+                new_out =self .config .get (f"output_dir_{chosen_console .lower ()}","")
+                self .input_output .setText (new_out )
+                self .config ["output_dir"]=new_out
+                self .input_output .blockSignals (False )
+
+            save_config (self .config )
+
+            self .tabs .setCurrentIndex (0 )
+            if hasattr (self ,"clear_console_output"):
+                self .clear_console_output ()
+
+            if hasattr (self ,"apply_visual_settings"):
+                self .apply_visual_settings ()
+            if hasattr (self ,"apply_console_theme_colors"):
+                self .apply_console_theme_colors ()
+            if hasattr (self ,"refresh_dynamic_icons"):
+                self .refresh_dynamic_icons ()
+            if hasattr (self ,"retranslate_ui"):
+                self .retranslate_ui ()
+            if hasattr (self ,"update_dynamic_ui"):
+                self .update_dynamic_ui ()
+            if hasattr (self ,"update_manual_input_context"):
+                self .update_manual_input_context ()
+            if hasattr (self ,"_update_settings_ui"):
+                self ._update_settings_ui ()
+            if hasattr (self ,"_update_cafe_adv_ui"):
+                self ._update_cafe_adv_ui ()
+
+            if hasattr (self ,"audio"):
+                self .audio .play_boot (chosen_console )
+
+            if hero_card is not None and hasattr (self ,"console_selector"):
+                if self .layout ()is not None :
+                    self .layout ().activate ()
+                if hasattr (self ,"header_widget")and self .header_widget .layout ()is not None :
+                    self .header_widget .layout ().activate ()
+                sel =self .console_selector
+                final_sel_text =sel .text ()
+                final_sel_icon =sel .icon ()
+                sel .setText ("")
+                sel .setIcon (QIcon ())
+                end_pt =sel .mapTo (self ,QPoint (0 ,0 ))
+                end_sz =sel .size ()
+                hero_card .setFont (sel .font ())
+                hero_card .setIconSize (sel .iconSize ())
+                hero_card .setStyleSheet (
+                f"{sel .styleSheet ()}\nQPushButton#ConsoleSelector {{ background-color: transparent; border-color: transparent; }}"
+                )
+                if final_sel_icon and not final_sel_icon .isNull ():
+                    hero_card .setIcon (final_sel_icon )
+                hero_card .setText (final_sel_text )
+                hero_card .setFixedSize (end_sz )
+                sx ,sy =hero_card .x (),hero_card .y ()
+                dx ,dy =end_pt .x ()-sx ,end_pt .y ()-sy
+                from PyQt6 .QtGui import QRegion
+                from .custom_widgets import _FlightOverlay
+                hero_card .ensurePolished ()
+                dpr =hero_card .devicePixelRatioF ()
+                pix =QPixmap (int (round (end_sz .width ()*dpr )),int (round (end_sz .height ()*dpr )))
+                pix .setDevicePixelRatio (dpr )
+                pix .fill (Qt .GlobalColor .transparent )
+                hero_card .render (pix ,QPoint (),QRegion (),QWidget .RenderFlag .DrawChildren )
+                flight =_FlightOverlay (self ,pix ,QPoint (sx ,sy ),end_pt ,end_sz )
+                flight .show ()
+                flight .raise_ ()
+                hero_card .hide ()
+                hero_card .deleteLater ()
+
+                def _step_hero (v ):
+                    flight .set_position (QPoint (int (round (sx +dx *v )),int (round (sy +dy *v ))))
+
+                def _done_hero ():
+                    sel .setText (final_sel_text )
+                    sel .setIcon (final_sel_icon )
+                    flight .hide ()
+                    flight .deleteLater ()
+
+                run_tween (
+                self ,
+                "welcome_hero",
+                320 ,
+                _ease_out_cubic ,
+                _step_hero ,
+                on_done =_done_hero ,
+                widget =self ,
+                respect_low_cap =False ,
+                )
+            elif hero_card is not None :
+                hero_card .hide ()
+                hero_card .deleteLater ()
+
+            def on_fade_out_complete ():
+                overlay .deleteLater ()
+                self ._is_finishing_welcome =False
+
+                for btn in welcome_buttons :
+                    if btn :
+                        btn .setEnabled (True )
+
+                if hasattr (self ,"console_selector"):
+                    self .console_selector .setEnabled (True )
+                if hasattr (self ,"btn_tab_dl"):
+                    self .btn_tab_dl .setEnabled (True )
+                if hasattr (self ,"btn_tab_cfg"):
+                    self .btn_tab_cfg .setEnabled (True )
+                if hasattr (self ,"btn_tab_credits"):
+                    self .btn_tab_credits .setEnabled (True )
+                if not getattr (sys ,"frozen",False ):
+                    QTimer .singleShot (600 ,self .check_python_environment )
+                from .app_utils_dialogs import refresh_cursor_at_mouse
+                QTimer .singleShot (0 ,refresh_cursor_at_mouse )
+
+            run_tween (
+            overlay ,
+            "welcome_out",
+            220 ,
+            _ease_out_cubic ,
+            lambda v :overlay_opacity .setOpacity (max (0.0 ,1.0 -v )),
+            on_done =on_fade_out_complete ,
+            widget =central ,
+            )
+
+        run_tween (
+        overlay ,
+        "welcome_in",
+        190 ,
+        _ease_in_out_quad ,
+        lambda v :overlay_opacity .setOpacity (max (0.0 ,min (1.0 ,v ))),
+        on_done =on_fade_in_complete ,
+        widget =central ,
+        )
+
+    def _step_spinner (self ):
+        if hasattr (self ,"lbl_dl_mode")and getattr (self ,"spinner_frames",None ):
+            frame =self .spinner_frames [self .spinner_idx %len (self .spinner_frames )]
+            self .lbl_dl_mode .setText (f" {frame } ")
+            self .spinner_idx +=1
+
+    def on_cafe_options_changed (self ):
+        if getattr (self ,"_is_loading_ui",False ):
+            return
+        if hasattr (self ,"radio_mlc"):
+            if self .radio_mlc .isChecked ():
+                parts =["MLC"]
+            elif self .radio_slc .isChecked ():
+                parts =["SLC"]
+            elif hasattr (self ,"radio_vwii")and self .radio_vwii .isChecked ():
+                parts =["vWii"]
+            else :
+                parts =["MLC","SLC","vWii"]
+
+            if hasattr (self ,"radio_usa")and self .radio_usa .isChecked ():
+                reg ="USA"
+            elif hasattr (self ,"radio_jpn")and self .radio_jpn .isChecked ():
+                reg ="JPN"
+            else :
+                reg ="EUR"
+
+            self .config ["cafe_partitions"]=parts
+            self .config ["cafe_region"]=reg
+            self .trigger_auto_save ()
+
+    def on_ctr_options_changed (self ):
+        if getattr (self ,"_is_loading_ui",False ):
+            return
+        if hasattr (self ,"radio_ctr_usa")and self .radio_ctr_usa .isChecked ():
+            reg ="USA"
+        elif hasattr (self ,"radio_ctr_jpn")and self .radio_ctr_jpn .isChecked ():
+            reg ="JPN"
+        elif hasattr (self ,"radio_ctr_aus")and self .radio_ctr_aus .isChecked ():
+            reg ="AUS"
+        elif hasattr (self ,"radio_ctr_kor")and self .radio_ctr_kor .isChecked ():
+            reg ="KOR"
+        elif hasattr (self ,"radio_ctr_chn")and self .radio_ctr_chn .isChecked ():
+            reg ="CHN"
+        elif hasattr (self ,"radio_ctr_twn")and self .radio_ctr_twn .isChecked ():
+            reg ="TWN"
+        else :
+            reg ="EUR"
+
+        model ="NEW"if (hasattr (self ,"radio_new_3ds")and self .radio_new_3ds .isChecked ())else "OLD"
+
+        self .config ["ctr_region"]=reg
+        self .config ["ctr_model"]=model
+        self .trigger_auto_save ()
+
+    def _handle_nsp_toggle (self ,checked ):
+        if checked :
+            title =self .T ("nsp_warning_title")
+            msg =self .T ("nsp_warning_msg")
+
+            msg_box =QMessageBox (self )
+            msg_box .setWindowTitle (title )
+            msg_box .setText (msg )
+            msg_box .setIcon (QMessageBox .Icon .Warning )
+
+            msg_box .addButton (self .T ("btn_yes"),QMessageBox .ButtonRole .YesRole )
+            btn_no =msg_box .addButton (self .T ("btn_no"),QMessageBox .ButtonRole .NoRole )
+            msg_box .setDefaultButton (btn_no )
+
+            if hasattr (self ,"get_app_icon"):
+                msg_box .setWindowIcon (self .get_app_icon ())
+
+            msg_box .exec ()
+
+            if msg_box .clickedButton ()==btn_no :
+                if hasattr (self ,"chk_build_nsp"):
+                    self .chk_build_nsp .blockSignals (True )
+                    self .chk_build_nsp .setChecked (False )
+                    self .chk_build_nsp .blockSignals (False )
+                if hasattr (self ,"config"):
+                    self .config ["build_nsp"]=False
+                return
+
+        if hasattr (self ,"config"):
+            self .config ["build_nsp"]=bool (checked )
+        self .trigger_auto_save ()
+
+    def update_dynamic_ui (self ,*args ):
+        mode =getattr (self ,"current_console","NX")
+        is_nx =(mode =="NX")
+        is_ctr =(mode =="CTR")
+        is_cafe =(mode =="CAFE")
+        is_welcome =(mode =="WELCOME")
+        is_adv =self .chk_adv_mode .isChecked ()if hasattr (self ,"chk_adv_mode")else bool (self .config .get ("advanced_mode",False ))
+
+        if hasattr (self ,"header_widget"):
+            self .header_widget .setVisible (not is_welcome )
+        if hasattr (self ,"nav_wrapper"):
+            self .nav_wrapper .setVisible (not is_welcome )
+        if hasattr (self ,"btn_tab_credits"):
+            self .btn_tab_credits .setVisible (not is_welcome )
+        if hasattr (self ,"volume_slider")and self .volume_slider .parentWidget ():
+            self .volume_slider .parentWidget ().setVisible (not is_welcome )
+
+        if hasattr (self ,"chk_unlimited_console"):
+            self .chk_unlimited_console .setVisible (is_adv and not is_welcome )
+
+        if hasattr (self ,"radio_latest")and hasattr (self ,"radio_manual"):
+            if is_cafe or is_ctr or is_nx :
+                self .radio_latest .setVisible (True )
+                self .radio_manual .setVisible (is_adv )
+                if not is_adv and self .radio_manual .isChecked ():
+                    self .radio_latest .setChecked (True )
+            else :
+                self .radio_latest .setVisible (False )
+                self .radio_manual .setVisible (False )
+
+            is_manual =self .radio_manual .isChecked ()and is_adv
+
+            if hasattr (self ,"manual_input_container"):
+                self .manual_input_container .setVisible ((is_nx or is_cafe or is_ctr )and is_manual )
+            if hasattr (self ,"input_manual"):
+                self .input_manual .setVisible ((is_nx or is_cafe or is_ctr )and is_manual )
+            if hasattr (self ,"lbl_manual_hint"):
+                self .lbl_manual_hint .setVisible ((is_nx or is_cafe or is_ctr )and is_manual )
+            if hasattr (self ,"lbl_datfile_link"):
+                self .lbl_datfile_link .setVisible ((is_nx or is_cafe or is_ctr )and is_manual )
+
+        if hasattr (self ,"radio_list"):
+            show_list =bool ((is_nx or is_cafe )and is_adv )
+            self .radio_list .setVisible (show_list )
+            if not show_list :
+                if hasattr (self ,"list_input_container"):
+                    self .list_input_container .setVisible (False )
+                if self .radio_list .isChecked ():
+                    self .radio_latest .setChecked (True )
+            else :
+                if hasattr (self ,"list_input_container"):
+                    self .list_input_container .setVisible (self .radio_list .isChecked ())
+            if hasattr (self ,"combo_nx_fw"):
+                self .combo_nx_fw .setVisible (is_nx )
+            if hasattr (self ,"combo_cafe_fw"):
+                self .combo_cafe_fw .setVisible (is_cafe )
+                if is_cafe and hasattr (self ,"populate_cafe_firmware_list"):
+                    self .populate_cafe_firmware_list ()
+
+        if hasattr (self ,"page_target_cafe"):
+            self .page_target_cafe .setVisible (is_cafe )
+            is_cafe_manual =(is_cafe and hasattr (self ,"radio_manual")and self .radio_manual .isChecked ()and is_adv )
+
+            if hasattr (self ,"lbl_manual_hint_cafe"):
+                self .lbl_manual_hint_cafe .setVisible (False )
+            is_cafe_list =(is_cafe and hasattr (self ,"radio_list")and self .radio_list .isChecked ()and is_adv )
+            show_cafe_warn =is_cafe_manual or is_cafe_list
+            if hasattr (self ,"frame_warn_cafe"):
+                was_warn_vis =self .frame_warn_cafe .isVisible ()
+                self .frame_warn_cafe .setVisible (show_cafe_warn )
+                if show_cafe_warn and not was_warn_vis and hasattr (self ,"animate_widget_fade"):
+                    self .animate_widget_fade (self .frame_warn_cafe )
+
+            show_reg =is_cafe and not is_cafe_manual
+            if hasattr (self ,"cafe_reg_container"):
+                was_reg_vis =self .cafe_reg_container .isVisible ()
+                self .cafe_reg_container .setVisible (show_reg )
+                if show_reg and not was_reg_vis and hasattr (self ,"animate_widget_fade"):
+                    self .animate_widget_fade (self .cafe_reg_container )
+
+        if hasattr (self ,"page_target_ctr"):
+            self .page_target_ctr .setVisible (is_ctr )
+            if hasattr (self ,"ctr_reg_container"):
+                self .ctr_reg_container .setVisible (is_ctr )
+            show_other_ctr =bool (
+            is_adv and (
+            self .chk_ctr_other_regions .isChecked ()
+            if hasattr (self ,"chk_ctr_other_regions")
+            else self .config .get ("ctr_show_other_regions",False )
+            )
+            )
+            extra_ctr_radios =[
+            getattr (self ,attr ,None )
+            for attr in ("radio_ctr_aus","radio_ctr_kor","radio_ctr_chn","radio_ctr_twn")
+            ]
+            for r_btn in extra_ctr_radios :
+                if r_btn is not None :
+                    was_vis =r_btn .isVisible ()
+                    r_btn .setVisible (show_other_ctr )
+                    if show_other_ctr and not was_vis and hasattr (self ,"animate_widget_fade"):
+                        self .animate_widget_fade (r_btn ,150 )
+            if not show_other_ctr and any (r_btn is not None and r_btn .isChecked ()for r_btn in extra_ctr_radios ):
+                if hasattr (self ,"radio_ctr_eur"):
+                    self .radio_ctr_eur .setChecked (True )
+
+        for setting in ("hactool","keys","prodinfo"):
+            if hasattr (self ,"labels_config")and setting in self .labels_config :
+                self .labels_config [setting ].setVisible (is_nx )
+            if hasattr (self ,f"input_{setting }"):
+                getattr (self ,f"input_{setting }").setVisible (is_nx )
+            if hasattr (self ,f"btn_browse_{setting }"):
+                getattr (self ,f"btn_browse_{setting }").setVisible (is_nx )
+
+        if hasattr (self ,"btn_auto_hactool"):
+            self .btn_auto_hactool .setVisible (is_nx )
+
+        if hasattr (self ,"lbl_otp"):
+            self .lbl_otp .setVisible (is_cafe )
+        if hasattr (self ,"input_otp"):
+            self .input_otp .setVisible (is_cafe )
+        if hasattr (self ,"btn_browse_otp"):
+            self .btn_browse_otp .setVisible (is_cafe )
+
+        if hasattr (self ,"lbl_boot9"):
+            self .lbl_boot9 .setVisible (is_ctr )
+        if hasattr (self ,"input_boot9"):
+            self .input_boot9 .setVisible (is_ctr )
+        if hasattr (self ,"btn_browse_boot9"):
+            self .btn_browse_boot9 .setVisible (is_ctr )
+
+        if hasattr (self ,"btn_update"):
+            self .btn_update .setText (self .T ("btn_update"))
+
+        self .refresh_dynamic_icons ()
+
+        if hasattr (self ,"chk_build_nsp"):
+            show_nsp =bool (is_adv and is_nx )
+            was_nsp =self .chk_build_nsp .isVisible ()
+            self .chk_build_nsp .setVisible (show_nsp )
+            if show_nsp and not was_nsp and hasattr (self ,"animate_widget_fade"):
+                self .animate_widget_fade (self .chk_build_nsp ,150 )
+
+            if not is_adv :
+                self .chk_build_nsp .blockSignals (True )
+                self .chk_build_nsp .setChecked (False )
+                self .chk_build_nsp .blockSignals (False )
+                if hasattr (self ,"config"):
+                    self .config ["build_nsp"]=False
+
+        if hasattr (self ,"cont_nx_extract")and hasattr (self ,"chk_nx_extract"):
+            show_nx_ext =bool (is_adv and is_nx )
+            was_nx_ext =self .cont_nx_extract .isVisible ()
+            self .cont_nx_extract .setVisible (show_nx_ext )
+            if show_nx_ext and not was_nx_ext and hasattr (self ,"animate_widget_fade"):
+                self .animate_widget_fade (self .cont_nx_extract ,150 )
+
+            if not is_adv :
+                self .chk_nx_extract .blockSignals (True )
+                self .chk_nx_extract .setChecked (False )
+                self .chk_nx_extract .blockSignals (False )
+                if hasattr (self ,"config"):
+                    self .config ["nx_extract"]=False
+
+        if hasattr (self ,"cont_ctr_decrypt")and hasattr (self ,"chk_ctr_decrypt"):
+            show_ctr_dec =bool (is_adv and is_ctr )
+            was_ctr_dec =self .cont_ctr_decrypt .isVisible ()
+            self .cont_ctr_decrypt .setVisible (show_ctr_dec )
+            if show_ctr_dec and not was_ctr_dec and hasattr (self ,"animate_widget_fade"):
+                self .animate_widget_fade (self .cont_ctr_decrypt ,150 )
+            if not is_adv :
+                self .chk_ctr_decrypt .blockSignals (True )
+                self .chk_ctr_decrypt .setChecked (False )
+                self .chk_ctr_decrypt .blockSignals (False )
+                if hasattr (self ,"config"):
+                    self .config ["decrypt_cia"]=False
+
+        if hasattr (self ,"cont_ctr_extract")and hasattr (self ,"chk_ctr_extract"):
+            show_ctr_ext =bool (is_adv and is_ctr )
+            was_ctr_ext =self .cont_ctr_extract .isVisible ()
+            self .cont_ctr_extract .setVisible (show_ctr_ext )
+            if show_ctr_ext and not was_ctr_ext and hasattr (self ,"animate_widget_fade"):
+                self .animate_widget_fade (self .cont_ctr_extract ,150 )
+            if not is_adv :
+                self .chk_ctr_extract .blockSignals (True )
+                self .chk_ctr_extract .setChecked (False )
+                self .chk_ctr_extract .blockSignals (False )
+                if hasattr (self ,"config"):
+                    self .config ["extract_ctr"]=False
+
+    def set_ui_locked (self ,locked ):
+        self .btn_tab_cfg .setEnabled (not locked )
+        self .btn_tab_credits .setEnabled (not locked )
+        self .btn_tab_restart .setEnabled (not locked )
+        self .console_selector .setEnabled (not locked )
 
         for attr in (
-            "radio_latest", "radio_list", "radio_manual", "input_manual",
-            "combo_nx_fw", "chk_build_nsp", "page_target_cafe", "page_target_ctr",
-            "btn_clear_console", "chk_unlimited_console", "btn_update"
+        "radio_latest","radio_list","radio_manual","input_manual",
+        "combo_nx_fw","combo_cafe_fw","chk_build_nsp","cont_nx_extract","chk_nx_extract","page_target_cafe","page_target_ctr",
+        "btn_clear_console","chk_unlimited_console","btn_update"
         ):
-            if hasattr(self, attr):
-                getattr(self, attr).setEnabled(not locked)
+            if hasattr (self ,attr ):
+                getattr (self ,attr ).setEnabled (not locked )
+        from .app_utils_dialogs import refresh_cursor_at_mouse
+        QTimer .singleShot (0 ,refresh_cursor_at_mouse )
 
-    def clear_console_output(self, *args):
-        if getattr(self, "worker", None) is not None and self.worker.isRunning():
+    def clear_console_output (self ,*args ):
+        if getattr (self ,"worker",None )is not None and self .worker .isRunning ():
             return
 
-        if hasattr(self, "console"):
-            self.console.clear()
-        if hasattr(self, "progress_bar"):
-            self.progress_bar.setValue(0)
-        if hasattr(self, "lbl_progress_pct"):
-            self.lbl_progress_pct.setText("0%")
-        if hasattr(self, "_last_rendered_pct"):
-            self._last_rendered_pct = 0
-        if hasattr(self, "spinner_timer"):
-            self.spinner_timer.stop()
-        if hasattr(self, "symbol_reset_timer"):
-            self.symbol_reset_timer.stop()
-        if hasattr(self, "update_dl_mode_label"):
-            self.update_dl_mode_label()
+        if hasattr (self ,"_clear_pending_logs"):
+            self ._clear_pending_logs ()
+        if hasattr (self ,"console"):
+            self .console .clear ()
+        if hasattr (self ,"progress_bar"):
+            from .app_utils_dialogs import cancel_tween
+            cancel_tween (self .progress_bar ,"progress")
+            self ._progress_target =0
+            self .progress_bar .setValue (0 )
+        if hasattr (self ,"lbl_progress_pct"):
+            self .lbl_progress_pct .setText ("0%")
+        if hasattr (self ,"_last_rendered_pct"):
+            self ._last_rendered_pct =0
+        if hasattr (self ,"spinner_timer"):
+            self .spinner_timer .stop ()
+        if hasattr (self ,"symbol_reset_timer"):
+            self .symbol_reset_timer .stop ()
+        if hasattr (self ,"update_dl_mode_label"):
+            self .update_dl_mode_label ()
 
-    def switch_tab_animated(self, index):
-        if self.tabs.currentIndex() == index or getattr(self, "_is_switching_tab", False):
+    def switch_tab_animated (self ,index ):
+        if self .tabs .currentIndex ()==index :
             return
-        self._is_switching_tab = True
 
-        if getattr(self, "_settings_dirty", False):
-            if hasattr(self, "trigger_auto_save"):
-                self.trigger_auto_save()
-            else:
-                save_config(self.config)
-            self._settings_dirty = False
+        if getattr (self ,"_settings_dirty",False ):
+            if hasattr (self ,"trigger_auto_save"):
+                self .trigger_auto_save ()
+            else :
+                save_config (self .config )
+            self ._settings_dirty =False
 
-        self.btn_tab_dl.setEnabled(False)
-        self.btn_tab_cfg.setEnabled(False)
-        self.btn_tab_credits.setEnabled(False)
-
-        if hasattr(self, "fade_overlay") and self.fade_overlay:
-            try:
-                self.fade_overlay.deleteLater()
-            except Exception:
-                pass
-            self.fade_overlay = None
-
-        self.fade_overlay = QWidget(self.tabs)
-        self.fade_overlay.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.fade_overlay.resize(self.tabs.size())
-
-        theme_pref = self.config.get("theme", "auto")
-        bg_color = "#F8F9FA"
-        if theme_pref == "oled":
-            bg_color = "#000000"
-        elif theme_pref == "dark" or (theme_pref == "auto" and getattr(self, "get_effective_is_dark", lambda: False)()):
-            bg_color = "#3C3C44"
-
-        self.fade_overlay.setStyleSheet(f"background-color: {bg_color};")
-        self.overlay_opacity = QGraphicsOpacityEffect(self.fade_overlay)
-        self.fade_overlay.setGraphicsEffect(self.overlay_opacity)
-        self.overlay_opacity.setOpacity(0.0)
-        self.fade_overlay.show()
-
-        self.anim_fade_in = QPropertyAnimation(self.overlay_opacity, b"opacity")
-        self.anim_fade_in.setDuration(55)
-        self.anim_fade_in.setStartValue(0.0)
-        self.anim_fade_in.setEndValue(1.0)
-        self.anim_fade_in.setEasingCurve(QEasingCurve.Type.OutQuad)
-
-        def on_fade_in_finished():
-            self.tabs.setCurrentIndex(index)
-            self.sync_nav_buttons(index)
+        def show_tab():
             if index == 1:
                 if hasattr(self, "_update_settings_ui"):
                     self._update_settings_ui()
                 if hasattr(self, "_update_cafe_adv_ui"):
                     self._update_cafe_adv_ui()
+            self.tabs.setCurrentIndex(index)
+            if self.config.get("rainbow_mode", False) and hasattr(self, "tick_rainbow"):
+                self.tick_rainbow(force=True)
 
-            self.anim_fade_out = QPropertyAnimation(self.overlay_opacity, b"opacity")
-            self.anim_fade_out.setDuration(85)
-            self.anim_fade_out.setStartValue(1.0)
-            self.anim_fade_out.setEndValue(0.0)
-            self.anim_fade_out.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self .sync_nav_buttons (index )
+        crossfade (self .tabs ,show_tab )
 
-            def on_fade_out_finished():
-                if hasattr(self, "fade_overlay") and self.fade_overlay:
-                    self.fade_overlay.deleteLater()
-                    self.fade_overlay = None
-                self._is_switching_tab = False
-                if not (getattr(self, "worker", None) is not None and self.worker.isRunning()):
-                    self.btn_tab_dl.setEnabled(True)
-                    self.btn_tab_cfg.setEnabled(True)
-                    self.btn_tab_credits.setEnabled(True)
+    def sync_nav_buttons (self ,index ):
+        buttons =(self .btn_tab_dl ,self .btn_tab_cfg ,self .btn_tab_credits )
+        if 0 <=index <len (buttons )and hasattr (self ,"btn_tab_dl"):
+            buttons [index ].setChecked (True )
+        if hasattr (self ,"_animate_nav_indicator"):
+            self ._animate_nav_indicator (index )
 
-            self.anim_fade_out.finished.connect(on_fade_out_finished)
-            self.anim_fade_out.start()
-
-        self.anim_fade_in.finished.connect(on_fade_in_finished)
-        self.anim_fade_in.start()
-
-    def sync_nav_buttons(self, index):
-        buttons = (self.btn_tab_dl, self.btn_tab_cfg, self.btn_tab_credits)
-        if 0 <= index < len(buttons) and hasattr(self, "btn_tab_dl"):
-            buttons[index].setChecked(True)
-
-    def prompt_restart(self, *args):
-        if getattr(self, "worker", None) is not None and self.worker.isRunning():
-            msg_box = QMessageBox(self)
-            msg_box.setWindowTitle(self.T("restart_blocked_title"))
-            msg_box.setText(self.T("restart_blocked_msg"))
-            msg_box.exec()
+    def prompt_restart (self ,*args ):
+        if getattr (self ,"worker",None )is not None and self .worker .isRunning ():
+            msg_box =QMessageBox (self )
+            msg_box .setWindowTitle (self .T ("restart_blocked_title"))
+            msg_box .setText (self .T ("restart_blocked_msg"))
+            msg_box .exec ()
             return
 
-        msg_box = QMessageBox(self)
-        msg_box.setWindowTitle(self.T("restart_title"))
-        msg_box.setText(self.T("restart_msg"))
+        msg_box =QMessageBox (self )
+        msg_box .setWindowTitle (self .T ("restart_title"))
+        msg_box .setText (self .T ("restart_msg"))
 
-        btn_yes = msg_box.addButton(self.T("btn_yes"), QMessageBox.ButtonRole.YesRole)
-        btn_no = msg_box.addButton(self.T("btn_no"), QMessageBox.ButtonRole.NoRole)
-        msg_box.setDefaultButton(btn_no)
-        msg_box.exec()
+        btn_yes =msg_box .addButton (self .T ("btn_yes"),QMessageBox .ButtonRole .YesRole )
+        btn_no =msg_box .addButton (self .T ("btn_no"),QMessageBox .ButtonRole .NoRole )
+        msg_box .setDefaultButton (btn_no )
+        msg_box .exec ()
 
-        if msg_box.clickedButton() == btn_yes:
-            self.execute_restart()
+        if msg_box .clickedButton ()==btn_yes :
+            self .execute_restart ()
 
-    def restart_app(self, *args):
-        self.execute_restart(*args)
+    def execute_restart (self ,*args ):
+        self ._spawn_new_instance_and_quit (save_before_exit =True )
 
-    def execute_restart(self, *args):
-        self._is_restarting = True
+    def show_corruption_warning (self ,*args ):
+        msg_box =QMessageBox (self )
+        msg_box .setWindowTitle (self .T ("msg_corrupted_title"))
+        msg_box .setText (self .T ("msg_corrupted_desc"))
+        msg_box .addButton (self .T ("btn_ok"),QMessageBox .ButtonRole .AcceptRole )
+        msg_box .exec ()
 
-        for timer_attr in ("save_timer", "rainbow_timer", "_sigint_timer", "updater_spinner_timer", "_vol_save_timer"):
-            timer = getattr(self, timer_attr, None)
-            if timer and hasattr(timer, "isActive") and timer.isActive():
-                timer.stop()
+    def show_easter_egg (self ,*args ):
+        msg_box =QMessageBox (self )
+        msg_box .setWindowTitle (self .T ("msg_easter_egg_title"))
+        msg_box .setText (self .T ("msg_easter_egg_desc"))
+        msg_box .addButton (self .T ("btn_ok"),QMessageBox .ButtonRole .AcceptRole )
+        msg_box .exec ()
 
-        if hasattr(self, "audio"):
-            try:
-                if hasattr(self.audio, "cleanup"):
-                    self.audio.cleanup()
-                elif hasattr(self.audio, "stop_all"):
-                    self.audio.stop_all()
-            except Exception:
+    def show_eula_if_needed (self ,*args ):
+        show_full_eula ,dont_show_again =True ,False
+        if os .path .exists (EULA_FILE ):
+            try :
+                with open (EULA_FILE ,"r",encoding ="utf-8")as f :
+                    data =json .load (f )
+                    if data .get ("accepted")is True :
+                        show_full_eula =False
+                    if data .get ("dont_show_again")is True :
+                        dont_show_again =True
+            except Exception :
                 pass
 
-        try:
-            if hasattr(self, "commit_save_to_disk"):
-                self.commit_save_to_disk()
-            elif hasattr(self, "config"):
-                save_config(self.config)
-        except Exception:
-            pass
-
-        if hasattr(self, "perform_security_cleanup"):
-            self.perform_security_cleanup()
-
-        if hasattr(self, "app_lock") and self.app_lock.isLocked():
-            try:
-                self.app_lock.unlock()
-            except Exception:
-                pass
-
-        clean_env = os.environ.copy()
-        clean_env.pop("_MEIPASS2", None)
-        clean_env.pop("_MEIPASS", None)
-        clean_env.pop("APPDIR", None)
-        clean_env.pop("OWD", None)
-        clean_env.pop("ARGV0", None)
-
-        if sys.platform.startswith("linux"):
-            clean_env.pop("LD_LIBRARY_PATH", None)
-            clean_env.pop("LD_LIBRARY_PATH_ORIG", None)
-            clean_env.pop("LD_PRELOAD", None)
-            clean_env.pop("QT_PLUGIN_PATH", None)
-            clean_env.pop("QML2_IMPORT_PATH", None)
-            clean_env.pop("PYTHONPATH", None)
-            clean_env.pop("PYTHONHOME", None)
-            clean_env.pop("PYINSTALLER_RESET_ENVIRONMENT", None)
-            for env_key in ("PATH", "XDG_DATA_DIRS", "GI_TYPELIB_PATH", "GST_PLUGIN_SYSTEM_PATH", "GST_PLUGIN_PATH"):
-                if env_key in clean_env:
-                    filtered = [
-                        p for p in clean_env[env_key].split(os.pathsep)
-                        if p and not p.startswith(("/tmp/.mount_", "/tmp/_MEI", "/tmp/appimage_extracted_"))
-                    ]
-                    if filtered:
-                        clean_env[env_key] = os.pathsep.join(filtered)
-                    else:
-                        clean_env.pop(env_key, None)
-            clean_env["APPIMAGE_EXTRACT_AND_RUN"] = "1"
-
-        is_frozen = getattr(sys, "frozen", False)
-
-        if sys.platform == "darwin":
-            if is_frozen:
-                mac_app = get_mac_app_bundle_path(sys.executable)
-                if mac_app.endswith(".app") and os.path.exists(mac_app):
-                    args_list = ["open", "-n", mac_app]
-                    work_dir = os.path.dirname(mac_app)
-                else:
-                    exe_target = os.path.abspath(sys.executable)
-                    work_dir = os.path.dirname(exe_target)
-                    args_list = [exe_target] + [a for a in sys.argv[1:] if a != "--updater"]
-            else:
-                script_path = os.path.abspath(sys.argv[0])
-                work_dir = os.path.dirname(script_path) or os.getcwd()
-                args_list = [sys.executable, script_path] + [a for a in sys.argv[1:] if a != "--updater"]
-
-        elif sys.platform == "win32":
-            if is_frozen:
-                exe_target = os.path.abspath(sys.executable)
-                work_dir = os.path.dirname(exe_target)
-                args_list = [exe_target] + [a for a in sys.argv[1:] if a != "--updater"]
-            else:
-                py_exec = sys.executable
-                if py_exec.lower().endswith("python.exe"):
-                    pyw = os.path.join(os.path.dirname(py_exec), "pythonw.exe")
-                    if os.path.exists(pyw):
-                        py_exec = pyw
-                script_path = os.path.abspath(sys.argv[0])
-                work_dir = os.path.dirname(script_path) or os.getcwd()
-                args_list = [py_exec, script_path] + [a for a in sys.argv[1:] if a != "--updater"]
-
-        else:
-            if is_frozen:
-                appimage_env = os.environ.get("ORIGINAL_APPIMAGE") or os.environ.get("APPIMAGE")
-                if appimage_env and os.path.exists(appimage_env):
-                    exe_target = os.path.abspath(appimage_env)
-                    work_dir = os.path.dirname(exe_target)
-                    clean_env["ORIGINAL_APPIMAGE"] = exe_target
-                else:
-                    exe_target = os.path.abspath(sys.executable)
-                    work_dir = os.path.dirname(exe_target)
-
-                try:
-                    st = os.stat(exe_target)
-                    os.chmod(exe_target, st.st_mode | stat.S_IEXEC | 0o755)
-                except Exception:
-                    pass
-                args_list = [exe_target] + [a for a in sys.argv[1:] if a != "--updater"]
-            else:
-                script_path = os.path.abspath(sys.argv[0])
-                work_dir = os.path.dirname(script_path) or os.getcwd()
-                args_list = [sys.executable, script_path] + [a for a in sys.argv[1:] if a != "--updater"]
-
-        kwargs = {
-            "cwd": work_dir,
-            "env": clean_env,
-            "stdin": subprocess.DEVNULL,
-            "stdout": subprocess.DEVNULL,
-            "stderr": subprocess.DEVNULL,
-            "close_fds": True
-        }
-
-        if sys.platform == "win32":
-            kwargs["creationflags"] = 0x00000008 | 0x00000200
-        else:
-            kwargs["start_new_session"] = True
-
-        if sys.platform.startswith("linux"):
-            launched_ok = False
-            error_reasons = []
-            debug_log_path = os.path.join(str(APPDATA_DIR), "linux_restart_debug.log")
-
-            def _try_linux_spawn(spawn_env, label):
-                log_file = None
-                try:
-                    os.makedirs(str(APPDATA_DIR), exist_ok=True)
-                    log_file = open(debug_log_path, "w+", encoding="utf-8", errors="replace")
-                except Exception:
-                    log_file = None
-
-                local_kwargs = dict(kwargs)
-                local_kwargs["env"] = spawn_env
-                if log_file is not None:
-                    local_kwargs["stdout"] = log_file
-                    local_kwargs["stderr"] = subprocess.STDOUT
-
-                try:
-                    proc = subprocess.Popen(args_list, **local_kwargs)
-                    for _ in range(15):
-                        QApplication.processEvents()
-                        time.sleep(0.1)
-                        if proc.poll() is not None:
-                            break
-                    if proc.poll() is None and os.path.exists(f"/proc/{proc.pid}"):
-                        if log_file is not None:
-                            try:
-                                log_file.close()
-                            except Exception:
-                                pass
-                        return True
-                    rc = proc.returncode
-                    out_txt = ""
-                    if log_file is not None:
-                        try:
-                            log_file.flush()
-                            log_file.seek(0)
-                            out_txt = log_file.read().strip()
-                            log_file.close()
-                        except Exception:
-                            pass
-                    error_reasons.append(f"{label}: process exited prematurely with code {rc}.\nOutput:\n{out_txt or '<no output>'}")
-                    return False
-                except Exception as exc:
-                    out_txt = ""
-                    if log_file is not None:
-                        try:
-                            log_file.flush()
-                            log_file.seek(0)
-                            out_txt = log_file.read().strip()
-                            log_file.close()
-                        except Exception:
-                            pass
-                    error_reasons.append(f"{label}: exception {repr(exc)}.\nOutput:\n{out_txt or '<no output>'}")
-                    return False
-
-            launched_ok = _try_linux_spawn(clean_env, "Attempt 1 (APPIMAGE_EXTRACT_AND_RUN=1)")
-
-            if not launched_ok and is_frozen:
-                fallback_env = clean_env.copy()
-                fallback_env.pop("APPIMAGE_EXTRACT_AND_RUN", None)
-                launched_ok = _try_linux_spawn(fallback_env, "Attempt 2 (Standard execution)")
-
-            if not launched_ok:
-                self._is_restarting = False
-                if hasattr(self, "app_lock"):
-                    try:
-                        self.app_lock.tryLock(100)
-                    except Exception:
-                        pass
-                target_bin = args_list[0] if args_list else "<unknown>"
-                details = (
-                    f"Unable to restart the application.\n\n"
-                    f"Target executable: {target_bin} (exists={os.path.exists(target_bin)})\n"
-                    f"Command: {' '.join(args_list)}\n"
-                    f"Working directory: {work_dir}\n"
-                    f"APPIMAGE={os.environ.get('APPIMAGE')}\n"
-                    f"ORIGINAL_APPIMAGE={os.environ.get('ORIGINAL_APPIMAGE')}\n\n"
-                    + "\n\n".join(error_reasons)
-                )
-                if hasattr(self, "console_write"):
-                    self.console_write(f"[ERROR] {details}\n")
-                err_box = QMessageBox(self)
-                if hasattr(self, "get_app_icon"):
-                    err_box.setWindowIcon(self.get_app_icon())
-                err_box.setIcon(QMessageBox.Icon.Critical)
-                err_box.setWindowTitle("Error")
-                err_box.setText(details)
-                err_box.exec()
-                return
-
-            self.hide()
-            QApplication.processEvents()
-            time.sleep(0.15)
-            self.close()
-            app = QApplication.instance()
-            if app:
-                app.quit()
+        if dont_show_again :
+            if self .current_console !="WELCOME":
+                QTimer .singleShot (200 ,lambda :self .start_update_check (auto =True ))
             return
 
-        try:
-            subprocess.Popen(args_list, **kwargs)
-        except Exception as e:
-            if hasattr(self, "console_write"):
-                self.console_write(f"[ERROR] Restart failed: {e}\n")
+        self ._eula_active =True
+        try :
+            dialog =EulaDialog (self ,show_full_eula ,getattr (self ,"T",lambda x :x ))
+            if dialog .exec ()==QDialog .DialogCode .Accepted :
+                try :
+                    os .makedirs (str (APPDATA_DIR ),exist_ok =True )
+                    with open (EULA_FILE ,"w",encoding ="utf-8")as f :
+                        json .dump ({
+                        "accepted":True ,
+                        "dont_show_again":dialog .dont_show_again ,
+                        "date":datetime .datetime .now ().isoformat ()
+                        },f ,indent =4 )
+                except OSError :
+                    logging .getLogger ("TriCoreBoot").warning (self .T ("log_eula_write_failed").format (APPDATA_DIR ),exc_info =True )
+            else :
+                sys .exit (0 )
+        finally :
+            self ._eula_active =False
 
-        self.close()
-        app = QApplication.instance()
-        if app:
-            app.quit()
+        if self .current_console !="WELCOME":
+            QTimer .singleShot (200 ,lambda :self .start_update_check (auto =True ))
 
-    def show_corruption_warning(self, *args):
-        msg_box = QMessageBox(self)
-        msg_box.setWindowTitle(self.T("msg_corrupted_title"))
-        msg_box.setText(self.T("msg_corrupted_desc"))
-        msg_box.exec()
-
-    def show_easter_egg(self, *args):
-        msg_box = QMessageBox(self)
-        msg_box.setWindowTitle(self.T("msg_easter_egg_title"))
-        msg_box.setText(self.T("msg_easter_egg_desc"))
-        msg_box.exec()
-
-    def show_eula_if_needed(self, *args):
-        show_full_eula, dont_show_again = True, False
-        if os.path.exists(EULA_FILE):
-            try:
-                with open(EULA_FILE, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    if data.get("accepted") is True:
-                        show_full_eula = False
-                    if data.get("dont_show_again") is True:
-                        dont_show_again = True
-            except Exception:
-                pass
-
-        if dont_show_again:
-            if self.current_console != "WELCOME":
-                QTimer.singleShot(200, lambda: self.start_update_check(auto=True))
+    def switch_console_mode (self ,index ):
+        if index ==3 :
             return
 
-        self._eula_active = True
-        try:
-            dialog = EulaDialog(self, show_full_eula, getattr(self, "T", lambda x: x))
-            if dialog.exec() == QDialog.DialogCode.Accepted:
-                try:
-                    os.makedirs(str(APPDATA_DIR), exist_ok=True)
-                    with open(EULA_FILE, "w", encoding="utf-8") as f:
-                        json.dump({
-                            "accepted": True,
-                            "dont_show_again": dialog.dont_show_again,
-                            "date": datetime.datetime.now().isoformat()
-                        }, f, indent=4)
-                except PermissionError:
-                    if hasattr(self, "console_write"):
-                        self.console_write(f"[WARN] Insufficient permissions to write EULA in {APPDATA_DIR}\n")
-                except Exception:
-                    pass
-            else:
-                sys.exit(0)
-        finally:
-            self._eula_active = False
-
-        if self.current_console != "WELCOME":
-            QTimer.singleShot(200, lambda: self.start_update_check(auto=True))
-
-    def switch_console_mode(self, index):
-        if index == 3 or getattr(self, "_is_switching_console", False):
+        modes =("NX","CTR","CAFE","WELCOME")
+        if not (0 <=index <len (modes )):
+            return
+        if getattr (self ,"_is_switching_console",False ):
+            self ._pending_console_index =index
+            return
+        self ._pending_console_index =None
+        new_mode =modes [index ]
+        if new_mode ==getattr (self ,"current_console",None ):
             return
 
-        modes = ("NX", "CTR", "CAFE", "WELCOME")
-        if not (0 <= index < len(modes)):
-            return
-        new_mode = modes[index]
-        if new_mode == getattr(self, "current_console", None):
-            return
+        self ._is_switching_console =True
+        self .current_console =new_mode
+        self .config ["console_mode"]=new_mode
 
-        self._is_switching_console = True
-        self.current_console = new_mode
-        self.config["console_mode"] = new_mode
+        if hasattr (self ,"audio"):
+            self .audio .fade_out_fast (duration =50 )
+        zones =[z for z in (getattr (self ,"lbl_title",None ),getattr (self ,"scroll_area",None ))if z is not None ]
+        crossfade (
+        self .centralWidget (),
+        lambda :self ._apply_console_mode (new_mode ),
+        480 ,
+        zones =zones ,
+        hole =getattr (self ,"console_selector",None ),
+        )
+        self .sync_nav_buttons (0 )
 
-        self.console_selector.setEnabled(False)
-        if hasattr(self, "audio"):
-            self.audio.fade_out_fast(duration=50)
-        self.sync_nav_buttons(0)
+    def _apply_console_mode (self ,new_mode ):
+        self .setUpdatesEnabled (False )
+        self ._light_console_switch =True
+        try :
+            if hasattr (self ,"input_output"):
+                self .input_output .blockSignals (True )
 
-        if hasattr(self, "console_fade_overlay") and self.console_fade_overlay:
-            try:
-                self.console_fade_overlay.deleteLater()
-            except Exception:
-                pass
-            self.console_fade_overlay = None
+            self .clear_console_output ()
+            if hasattr (self ,"audio"):
+                QTimer .singleShot (0 ,lambda m =new_mode :self .audio .play_boot (m )if self .current_console ==m else None )
 
-        self.console_fade_overlay = QWidget(self.tabs)
-        self.console_fade_overlay.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.console_fade_overlay.resize(self.tabs.size())
+            if hasattr (self ,"input_output"):
+                new_out =self .config .get (f"output_dir_{new_mode .lower ()}","")
+                self .input_output .setText (new_out )
+                self .config ["output_dir"]=new_out
+                self .input_output .blockSignals (False )
 
-        theme_pref = self.config.get("theme", "auto")
-        bg_color = "#F8F9FA"
-        if theme_pref == "oled":
-            bg_color = "#000000"
-        elif theme_pref == "dark" or (theme_pref == "auto" and getattr(self, "get_effective_is_dark", lambda: False)()):
-            bg_color = "#3C3C44"
+            self .apply_console_theme_colors ()
 
-        self.console_fade_overlay.setStyleSheet(f"background-color: {bg_color};")
-        self.console_overlay_opacity = QGraphicsOpacityEffect(self.console_fade_overlay)
-        self.console_fade_overlay.setGraphicsEffect(self.console_overlay_opacity)
-        self.console_overlay_opacity.setOpacity(0.0)
-        self.console_fade_overlay.show()
+            if hasattr (self ,"retranslate_ui"):
+                self .retranslate_ui ()
 
-        self.anim_console_fade_in = QPropertyAnimation(self.console_overlay_opacity, b"opacity")
-        self.anim_console_fade_in.setDuration(55)
-        self.anim_console_fade_in.setStartValue(0.0)
-        self.anim_console_fade_in.setEndValue(1.0)
-        self.anim_console_fade_in.setEasingCurve(QEasingCurve.Type.OutQuad)
+            if hasattr (self ,"btn_update"):
+                self .btn_update .setText (self .T ("btn_update"))
 
-        def d_on_fade_in_finished():
-            if hasattr(self, "input_output"):
-                self.input_output.blockSignals(True)
+            self .update_dynamic_ui ()
 
-            self.clear_console_output()
-            if hasattr(self, "audio"):
-                self.audio.play_boot(new_mode)
+            if hasattr (self ,"update_manual_input_context"):
+                self .update_manual_input_context ()
 
-            if hasattr(self, "input_output"):
-                new_out = self.config.get(f"output_dir_{new_mode.lower()}", "")
-                self.input_output.setText(new_out)
-                self.config["output_dir"] = new_out
-                self.input_output.blockSignals(False)
+            if hasattr (self ,"_update_settings_ui"):
+                self ._update_settings_ui ()
 
-            if hasattr(self, "apply_visual_settings"):
-                self.apply_visual_settings()
-            if hasattr(self, "apply_console_theme_colors"):
-                self.apply_console_theme_colors()
+            self .tabs .setCurrentIndex (0 )
+        finally :
+            self ._light_console_switch =False
+            self .setUpdatesEnabled (True )
+            self ._is_switching_console =False
+            if not (getattr (self ,"worker",None )is not None and self .worker .isRunning ()):
+                self .console_selector .setEnabled (True )
+                self .btn_tab_dl .setEnabled (True )
+                self .btn_tab_cfg .setEnabled (True )
+                self .btn_tab_credits .setEnabled (True )
 
-            if hasattr(self, "retranslate_ui"):
-                self.retranslate_ui()
+            self ._settings_dirty =False
+            if hasattr (self ,"trigger_auto_save"):
+                self .trigger_auto_save ()
+            else :
+                save_config (self .config )
 
-            if hasattr(self, "btn_update"):
-                self.btn_update.setText(self.T("btn_update"))
+            pending =getattr (self ,"_pending_console_index",None )
+            self ._pending_console_index =None
+            if pending is not None and 0 <=pending <3 and ("NX","CTR","CAFE")[pending ]!=self .current_console :
+                if hasattr (self ,"console_selector"):
+                    self .console_selector .blockSignals (True )
+                    self .console_selector .setCurrentIndex (pending )
+                    self .console_selector .blockSignals (False )
+                QTimer .singleShot (0 ,lambda :self .switch_console_mode (pending ))
 
-            self.update_dynamic_ui()
-
-            if hasattr(self, "update_manual_input_context"):
-                self.update_manual_input_context()
-
-            if hasattr(self, "_update_settings_ui"):
-                self._update_settings_ui()
-
-            self.tabs.setCurrentIndex(0)
-
-            self.anim_console_fade_out = QPropertyAnimation(self.console_overlay_opacity, b"opacity")
-            self.anim_console_fade_out.setDuration(85)
-            self.anim_console_fade_out.setStartValue(1.0)
-            self.anim_console_fade_out.setEndValue(0.0)
-            self.anim_console_fade_out.setEasingCurve(QEasingCurve.Type.OutCubic)
-
-            def d_on_fade_out_finished():
-                if hasattr(self, "console_fade_overlay") and self.console_fade_overlay:
-                    self.console_fade_overlay.deleteLater()
-                    self.console_fade_overlay = None
-                self._is_switching_console = False
-                if not (getattr(self, "worker", None) is not None and self.worker.isRunning()):
-                    self.console_selector.setEnabled(True)
-                    self.btn_tab_dl.setEnabled(True)
-                    self.btn_tab_cfg.setEnabled(True)
-                    self.btn_tab_credits.setEnabled(True)
-
-                if getattr(self, "_settings_dirty", False):
-                    self._settings_dirty = False
-                    if hasattr(self, "trigger_auto_save"):
-                        self.trigger_auto_save()
-                    else:
-                        save_config(self.config)
-                elif hasattr(self, "trigger_auto_save"):
-                    self.trigger_auto_save()
-                else:
-                    save_config(self.config)
-
-            self.anim_console_fade_out.finished.connect(d_on_fade_out_finished)
-            self.anim_console_fade_out.start()
-
-        self.anim_console_fade_in.finished.connect(d_on_fade_in_finished)
-        self.anim_console_fade_in.start()
-
-    def handle_fatal_crash(self, exc_type, exc_value, exc_traceback):
-        if hasattr(self, "perform_security_cleanup"):
-            self.perform_security_cleanup()
-        exception_hook(exc_type, exc_value, exc_traceback)

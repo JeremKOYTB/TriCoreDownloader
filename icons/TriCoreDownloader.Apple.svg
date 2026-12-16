@@ -51,7 +51,7 @@
   <rect width="128" height="128" rx="28" fill="url(#glassBody)"/>
   <rect x="0.5" y="0.5" width="127" height="127" rx="27.5" fill="none" stroke="url(#glassBorder)" stroke-width="1"/>
 
-  <g filter="url(#sharedForegroundShadow)">
+  <g filter="url(#sharedForegroundShadow)" transform="translate(0 1.5)">
     <path d="M24 82 L24 98 A 8 8 0 0 0 32 106 L96 106 A 8 8 0 0 0 104 98 L104 82"
           fill="none"
           stroke="url(#glassTray)"

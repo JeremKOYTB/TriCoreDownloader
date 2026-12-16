@@ -1,8 +1,9 @@
 import os
 import sys
+import gc
+import ctypes
 import stat
 import signal
-import datetime
 import subprocess
 import atexit
 import json
@@ -11,11 +12,6 @@ import shutil
 import urllib.request
 import urllib.error
 import time
-import ssl
-import platform
-
-ssl._create_default_https_context = ssl._create_unverified_context
-
 from pathlib import Path
 from PyQt6.QtWidgets import (
     QApplication, QMessageBox, QWidget, QGraphicsOpacityEffect,
@@ -23,23 +19,27 @@ from PyQt6.QtWidgets import (
     QCheckBox, QPushButton, QGridLayout, QTextEdit
 )
 from PyQt6.QtCore import (
-    Qt, QTimer, QPropertyAnimation, QEasingCurve, QByteArray,
-    QSize, QLockFile, QDir, QThread, pyqtSignal, QAbstractAnimation
+    Qt, QTimer, QPropertyAnimation, QSize, QLockFile, QThread, pyqtSignal, QAbstractAnimation
 )
-from PyQt6.QtGui import QIcon, QPixmap, QCursor, QTextOption, QPainter, QColor
+from PyQt6.QtGui import QIcon, QCursor, QTextOption
 
-from .config import EULA_FILE, APPDATA_DIR, save_config, APP_VERSION
-from .custom_widgets import EulaDialog
-from .app_utils_dialogs import exception_hook, ComboScrollFilter
+from .config import (
+    APPDATA_DIR, save_config, APP_VERSION, _T,
+    is_macos_apple_silicon, get_mac_app_bundle_path, build_clean_subprocess_env,
+)
+from .app_utils_dialogs import exception_hook, report_runtime_error, ComboScrollFilter, DialogTransitionFilter, SmoothScrollFilter, center_window_on_screen
 from .ui_core_layout import FirmwareAppUI
 from .audio_manager import AudioManager
 from .logos import (
     NX_LOGO_SVG, CTR_LOGO_WHITE_SVG, CTR_LOGO_BLACK_SVG,
-    CTR_LOGO_CLEAN_SVG, CAFE_LOGO_SVG, VOL_MUTE_SVG,
-    VOL_LOW_SVG, VOL_HIGH_SVG, RESTART_SVG, TCD_MAIN_LOGO
+    CAFE_LOGO_SVG, VOL_MUTE_SVG,
+    VOL_LOW_SVG, VOL_HIGH_SVG,
+    WARNING_SVG, SUCCESS_SVG, ERROR_SVG,
 )
-from .app_downloader import DownloadManagerMixin, _urlopen_safe
-from .app_ui_interactions import UiInteractionsMixin, get_mac_app_bundle_path
+from .app_downloader import DownloadManagerMixin
+from . import app_utils_dialogs as net_security
+from . import config as win_taskbar
+from .app_ui_interactions import UiInteractionsMixin
 
 sys.excepthook = exception_hook
 
@@ -48,54 +48,6 @@ if sys.platform.startswith("linux") and os.environ.get("APPIMAGE") and not os.en
 
 RE_DIGITS = re.compile(r"\d+")
 RE_MARKDOWN_NL = re.compile(r"(?<!\n)\n(?!\n)")
-
-
-def _is_arm64_arch_string(arch_str: str) -> bool:
-    clean = (arch_str or "").strip().lower()
-    return clean.startswith("arm64") or clean.startswith("aarch64")
-
-
-def _is_macos_apple_silicon() -> bool:
-    machine = (platform.machine() or "").strip().lower()
-    if _is_arm64_arch_string(machine):
-        return True
-
-    if hasattr(os, "uname"):
-        try:
-            if _is_arm64_arch_string(os.uname().machine):
-                return True
-        except Exception:
-            pass
-
-    if sys.platform == "darwin":
-        for sysctl_key in ("hw.optional.arm64", "sysctl.proc_translated"):
-            try:
-                res = subprocess.run(
-                    ["sysctl", "-n", sysctl_key],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    text=True,
-                    timeout=1,
-                )
-                if res.stdout.strip() == "1":
-                    return True
-            except Exception:
-                pass
-
-        try:
-            res = subprocess.run(
-                ["uname", "-m"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                timeout=1,
-            )
-            if _is_arm64_arch_string(res.stdout):
-                return True
-        except Exception:
-            pass
-
-    return False
 
 
 def find_compatible_asset(release, is_frozen=False):
@@ -107,7 +59,8 @@ def find_compatible_asset(release, is_frozen=False):
             return None, False
         return release.get("zipball_url"), False
 
-    assets = release.get("assets", [])
+    assets = release.get("assets")
+    assets = [a for a in assets if isinstance(a, dict) and isinstance(a.get("name"), str)] if isinstance(assets, list) else []
 
     if not is_frozen:
         os_keywords = (
@@ -128,7 +81,7 @@ def find_compatible_asset(release, is_frozen=False):
     sys_plat = sys.platform.lower()
 
     if sys_plat == "darwin":
-        is_arm = _is_macos_apple_silicon()
+        is_arm = is_macos_apple_silicon()
         exact_target = "tricoredownloader_macos_arm64.dmg" if is_arm else "tricoredownloader_macos_x64.dmg"
         for asset in assets:
             if asset.get("name", "").lower() == exact_target:
@@ -183,8 +136,13 @@ class FirmwareApp(DownloadManagerMixin, FirmwareAppUI, UiInteractionsMixin):
             self.app_lock.removeStaleLockFile()
             if not self.app_lock.tryLock(100):
                 if sys.__stderr__ is not None:
-                    print("[INFO] Another instance of TriCoreDownloader is already running.", file=sys.__stderr__)
+                    print(_T("msg_already_running", config_data.get("lang", "en")), file=sys.__stderr__)
                 sys.exit(0)
+
+        from .app_utils_dialogs import install_motion as _install_motion
+        _install_motion(config_data)
+
+        net_security.install_prompt(lambda key: self.T(key))
 
         super().__init__(config_data)
 
@@ -193,7 +151,7 @@ class FirmwareApp(DownloadManagerMixin, FirmwareAppUI, UiInteractionsMixin):
             if QApplication.instance():
                 QApplication.instance().setWindowIcon(self.get_app_icon())
         elif sys.platform == "win32":
-            self.setWindowIcon(self.get_app_icon())
+            self._apply_windows_taskbar_icon()
 
         self.keys_dir = os.path.join(appdata_dir, "temp_keys")
 
@@ -210,24 +168,6 @@ class FirmwareApp(DownloadManagerMixin, FirmwareAppUI, UiInteractionsMixin):
             if parent_layout:
                 parent_layout.setAlignment(self.console_selector, Qt.AlignmentFlag.AlignVCenter)
 
-        try:
-            self.console_selector.currentIndexChanged.disconnect()
-        except Exception:
-            pass
-        self.console_selector.currentIndexChanged.connect(self.switch_console_mode)
-
-        try:
-            self.nav_group.idClicked.disconnect()
-        except Exception:
-            pass
-        self.nav_group.idClicked.connect(self.switch_tab_animated)
-
-        try:
-            self.btn_tab_restart.clicked.disconnect()
-        except Exception:
-            pass
-        self.btn_tab_restart.clicked.connect(self.prompt_restart)
-
         self.spinner_frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
         self.spinner_idx = 0
         self.updater_spinner_timer = QTimer(self)
@@ -235,8 +175,8 @@ class FirmwareApp(DownloadManagerMixin, FirmwareAppUI, UiInteractionsMixin):
         self.is_auto_check = False
         self._is_checking_update = False
 
-        if hasattr(self, "console_selector") and self.console_selector.parentWidget():
-            header_layout = self.console_selector.parentWidget().layout()
+        if hasattr(self, "header_widget"):
+            header_layout = self.header_widget.layout()
             if header_layout:
                 self.update_container = QWidget()
                 self.update_right_layout = QHBoxLayout(self.update_container)
@@ -244,8 +184,9 @@ class FirmwareApp(DownloadManagerMixin, FirmwareAppUI, UiInteractionsMixin):
                 self.update_right_layout.setSpacing(6)
 
                 self.lbl_update_spinner = QLabel("")
-                self.lbl_update_spinner.setMinimumWidth(15)
+                self.lbl_update_spinner.setMinimumWidth(20)
                 self.lbl_update_spinner.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                self._update_spinner_gen = 0
 
                 self.opacity_effect = QGraphicsOpacityEffect(self.lbl_update_spinner)
                 self.lbl_update_spinner.setGraphicsEffect(self.opacity_effect)
@@ -263,13 +204,7 @@ class FirmwareApp(DownloadManagerMixin, FirmwareAppUI, UiInteractionsMixin):
                 
                 def _on_header_update_clicked():
                     from .custom_widgets import launch_updater
-                    try:
-                        launch_updater(self, getattr(self, "T", None))
-                    except TypeError:
-                        try:
-                            launch_updater(self)
-                        except TypeError:
-                            launch_updater()
+                    launch_updater(self, self.T)
                 
                 self.btn_update.clicked.connect(_on_header_update_clicked)
 
@@ -285,6 +220,8 @@ class FirmwareApp(DownloadManagerMixin, FirmwareAppUI, UiInteractionsMixin):
             self.radio_mlc.toggled.connect(self.on_cafe_options_changed)
             self.radio_slc.toggled.connect(self.on_cafe_options_changed)
             self.radio_both.toggled.connect(self.on_cafe_options_changed)
+            if hasattr(self, "radio_vwii"):
+                self.radio_vwii.toggled.connect(self.on_cafe_options_changed)
             self.radio_eur.toggled.connect(self.on_cafe_options_changed)
             self.radio_usa.toggled.connect(self.on_cafe_options_changed)
             self.radio_jpn.toggled.connect(self.on_cafe_options_changed)
@@ -313,7 +250,6 @@ class FirmwareApp(DownloadManagerMixin, FirmwareAppUI, UiInteractionsMixin):
 
             self.chk_unlimited_console = QCheckBox(self.T("chk_unlimited_console"))
             self.chk_unlimited_console.setToolTip(self.T("tt_unlimited"))
-            self.chk_unlimited_console.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
 
             if hasattr(self, "console") and self.console.parentWidget() and self.console.parentWidget().layout():
                 parent_layout = self.console.parentWidget().layout()
@@ -345,14 +281,55 @@ class FirmwareApp(DownloadManagerMixin, FirmwareAppUI, UiInteractionsMixin):
         self.apply_console_theme_colors()
         self.refresh_dynamic_icons()
 
+        self.dialog_transition_filter = DialogTransitionFilter(self, play_hey_cb=self._play_hey_sound)
+        QApplication.instance().installEventFilter(self.dialog_transition_filter)
+        if sys.platform == "win32":
+            from .app_utils_dialogs import WinModalBeepFilter
+            self._modal_beep_filter = WinModalBeepFilter(self._play_hey_sound)
+            QApplication.instance().installNativeEventFilter(self._modal_beep_filter)
         self.combo_scroll_filter = ComboScrollFilter(self)
         for combo in self.findChildren(QComboBox):
             combo.installEventFilter(self.combo_scroll_filter)
+        from PyQt6.QtWidgets import QRadioButton, QSizePolicy
+        for ctrl in self.findChildren((QCheckBox, QRadioButton)):
+            if ctrl.text().strip():
+                ctrl.setSizePolicy(QSizePolicy.Policy.Maximum, ctrl.sizePolicy().verticalPolicy())
+        from .app_utils_dialogs import install_toggle_pop
+        install_toggle_pop(self)
+        self.smooth_scroll_filter = SmoothScrollFilter(self)
+        QApplication.instance().installEventFilter(self.smooth_scroll_filter)
+        from .app_utils_dialogs import SmoothSliderFilter
+        self.smooth_slider_filter = SmoothSliderFilter(self)
+        QApplication.instance().installEventFilter(self.smooth_slider_filter)
+        self.install_rainbow_press_filter()
 
+        self._check_screen_resolution()
         self.center_on_screen()
+        if sys.platform == "win32":
+            self._apply_windows_taskbar_icon()
+        from .app_utils_dialogs import preload_dark_window, reveal_preloaded_window
+        dark_preloaded = preload_dark_window(self, hide_until_painted=True)
         self.show()
+        def _after_main_show():
+            self.center_on_screen()
+            if dark_preloaded:
+                reveal_preloaded_window(self)
+            if sys.platform == "win32":
+                self._apply_windows_taskbar_icon()
+            if getattr(self, "startup_anim", None) is not None:
+                QTimer.singleShot(30, self.startup_anim.start)
+        QTimer.singleShot(0, _after_main_show)
+        QTimer.singleShot(2500, self._start_cache_warmup)
+        if sys.platform == "win32":
+            QTimer.singleShot(9000, win_taskbar.protect_working_set)
+        QTimer.singleShot(9000, gc.freeze)
 
         def safe_cleanup():
+            try:
+                from .app_utils_dialogs import flush_windows_clipboard
+                flush_windows_clipboard()
+            except Exception:
+                pass
             try:
                 if hasattr(self, "config") and not getattr(self, "_is_restarting", False):
                     save_config(self.config)
@@ -366,17 +343,7 @@ class FirmwareApp(DownloadManagerMixin, FirmwareAppUI, UiInteractionsMixin):
         atexit.register(safe_cleanup)
 
         def crash_handler(exc_type, exc_value, exc_traceback):
-            try:
-                if hasattr(self, "config") and not getattr(self, "_is_restarting", False):
-                    save_config(self.config)
-                if hasattr(self, "perform_security_cleanup") and not getattr(self, "_is_restarting", False):
-                    self.perform_security_cleanup()
-                if hasattr(self, "app_lock") and self.app_lock.isLocked():
-                    self.app_lock.unlock()
-                if hasattr(self, "handle_fatal_crash"):
-                    self.handle_fatal_crash(exc_type, exc_value, exc_traceback)
-            except Exception:
-                pass
+            report_runtime_error(exc_type, exc_value, exc_traceback, self.T)
 
         sys.excepthook = crash_handler
 
@@ -384,10 +351,8 @@ class FirmwareApp(DownloadManagerMixin, FirmwareAppUI, UiInteractionsMixin):
         signal.signal(signal.SIGINT, self._signal_handler)
         self._sigint_timer = QTimer(self)
         self._sigint_timer.timeout.connect(lambda: None)
-        self._sigint_timer.start(200)
-
-        if getattr(self, "startup_anim", None) is not None:
-            self.startup_anim.start()
+        if sys.__stdin__ is not None and sys.__stdin__.isatty():
+            self._sigint_timer.start(250)
 
         if is_corrupted:
             save_config(self.config)
@@ -404,21 +369,14 @@ class FirmwareApp(DownloadManagerMixin, FirmwareAppUI, UiInteractionsMixin):
         self.volume_slider.setToolTip(self.T("lbl_volume"))
 
         self.lbl_vol_icon = QLabel()
-        self.lbl_vol_icon.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
 
         def update_main_vol_icon(val=None):
             if val is None:
                 val = self.volume_slider.value()
-            theme_pref = self.config.get("theme", "auto")
-            is_dark = theme_pref in ["dark", "oled"] or (theme_pref == "auto" and getattr(self, "get_effective_is_dark", lambda: False)())
-            text_color = "#FFFFFF" if is_dark else "#333333"
             svg_data = VOL_MUTE_SVG if val == 0 else (VOL_LOW_SVG if val < 50 else VOL_HIGH_SVG)
-
-            _, pm_vol = self._get_cached_icon(svg_data, is_dark, text_color)
+            pm_vol = self.get_svg_pixmap(svg_data, 20, 20)
             if not pm_vol.isNull():
-                self.lbl_vol_icon.setPixmap(
-                    pm_vol.scaled(20, 20, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-                )
+                self.lbl_vol_icon.setPixmap(pm_vol)
 
         self._update_vol_icon = update_main_vol_icon
         self._update_vol_icon(self.volume_slider.value())
@@ -457,6 +415,17 @@ class FirmwareApp(DownloadManagerMixin, FirmwareAppUI, UiInteractionsMixin):
         self.symbol_reset_timer = QTimer(self)
         self.symbol_reset_timer.setSingleShot(True)
         self.symbol_reset_timer.timeout.connect(self.update_dl_mode_label)
+
+        self._gc_timer = QTimer(self)
+        self._gc_timer.timeout.connect(self._purge_process_memory)
+        self._gc_timer.start(300000)
+
+        try:
+            import threading
+            from .app_downloader import ensure_local_csvs
+            threading.Thread(target=ensure_local_csvs, name="TitleDbCheck", daemon=True).start()
+        except Exception:
+            pass
 
         self.update_dynamic_ui()
 
@@ -508,20 +477,183 @@ class FirmwareApp(DownloadManagerMixin, FirmwareAppUI, UiInteractionsMixin):
             self.refresh_all_icons()
 
     def refresh_dynamic_icons(self):
+        if getattr(self, "_light_console_switch", False):
+            return
         try:
             super().refresh_dynamic_icons()
         except AttributeError:
             pass
+        if sys.platform == "win32":
+            self._apply_windows_taskbar_icon()
         if hasattr(self, "refresh_all_icons"):
             self.refresh_all_icons()
 
+    def _start_cache_warmup(self):
+        jobs = []
+        mode_now = getattr(self, "current_console", "NX")
+
+        def _style_job():
+            from .styles import prewarm_theme_styles, DEFAULT_ACCENT_COLORS as _DEFAULT_ACCENTS
+            raw = str(self.config.get("accent_color", "")).strip()
+            accent = "" if (not raw or raw.lower() in _DEFAULT_ACCENTS) else raw
+            prewarm_theme_styles(QApplication.instance(), self.config.get("theme", "auto"), accent)
+
+        jobs.append(_style_job)
+
+        def _import_job(module_name):
+            def _run():
+                import importlib
+                importlib.import_module(module_name, __package__)
+            return _run
+
+        for _worker_module in (".CTR.worker", ".NX.worker", ".CAFE.worker"):
+            jobs.append(_import_job(_worker_module))
+
+        def _dialog_job():
+            from PyQt6.QtWidgets import QMessageBox
+            from .app_utils_dialogs import _silence_qmessagebox_system_beep
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Question)
+            box.setWindowTitle(" ")
+            box.setText(" ")
+            box.addButton(self.T("btn_yes"), QMessageBox.ButtonRole.YesRole)
+            box.addButton(self.T("btn_no"), QMessageBox.ButtonRole.NoRole)
+            _silence_qmessagebox_system_beep(box)
+            box.ensurePolished()
+            box.adjustSize()
+            box.grab()
+            box.deleteLater()
+
+        jobs.append(_dialog_job)
+        audio = getattr(self, "audio", None)
+        if audio is not None and hasattr(audio, "preload_console_sounds"):
+            for mode in ("NX", "CTR", "CAFE"):
+                if mode != mode_now:
+                    jobs.append(lambda m=mode: audio.preload_console_sounds(m))
+
+        def _busy():
+            from .app_utils_dialogs import animations_active
+            worker = getattr(self, "worker", None)
+            return (
+                animations_active()
+                or QApplication.activeModalWidget() is not None
+                or QApplication.mouseButtons() != Qt.MouseButton.NoButton
+                or getattr(self, "_is_switching_console", False)
+                or (worker is not None and worker.isRunning())
+                or not self.isVisible()
+            )
+
+        def _step():
+            if not jobs:
+                return
+            if _busy():
+                QTimer.singleShot(400, _step)
+                return
+            job = jobs.pop(0)
+            try:
+                job()
+            except Exception:
+                pass
+            QTimer.singleShot(150, _step)
+
+        _step()
+
+    def _check_screen_resolution(self):
+        screen = self.screen() or QApplication.primaryScreen()
+        if not screen:
+            return
+        avail = screen.availableGeometry()
+        min_w, min_h = 800, 580
+        if avail.width() >= min_w and avail.height() >= min_h:
+            return
+        box = QMessageBox()
+        box.setWindowIcon(self.get_app_icon())
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle(self.T("msg_low_res_title"))
+        box.setText(self.T("msg_low_res_body").format(
+            cur_w=avail.width(), cur_h=avail.height(), min_w=min_w, min_h=min_h
+        ))
+        btn_start = box.addButton(self.T("btn_low_res_start"), QMessageBox.ButtonRole.AcceptRole)
+        btn_quit = box.addButton(self.T("btn_low_res_quit"), QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(btn_quit)
+        center_window_on_screen(box)
+        box.exec()
+        if box.clickedButton() != btn_start:
+            if hasattr(self, "app_lock") and self.app_lock.isLocked():
+                self.app_lock.unlock()
+            sys.exit(0)
+
     def get_app_icon(self):
-        if hasattr(self, "get_svg_icon"):
-            return QIcon(self.get_svg_icon(TCD_MAIN_LOGO))
-        pix = QPixmap()
-        if pix.loadFromData(QByteArray(TCD_MAIN_LOGO)):
-            return QIcon(pix)
-        return QIcon()
+        from .logos import get_application_icon
+        return get_application_icon()
+
+    def _apply_windows_taskbar_icon(self):
+        if sys.platform != "win32":
+            return
+        icon = self.get_app_icon()
+        self.setWindowIcon(icon)
+        if QApplication.instance():
+            QApplication.instance().setWindowIcon(icon)
+        win_taskbar.set_window_identity(int(self.winId()))
+
+    def _bind_screen_dpi_signals(self):
+        try:
+            wh = self.windowHandle()
+            if wh is not None and not getattr(self, "_dpi_handle_bound", False):
+                self._dpi_handle_bound = True
+                wh.screenChanged.connect(self._on_screen_or_dpi_changed)
+            scr = self.screen() or QApplication.primaryScreen()
+            if scr is not None and scr is not getattr(self, "_bound_dpi_screen", None):
+                prev = getattr(self, "_bound_dpi_screen", None)
+                if prev is not None:
+                    try:
+                        prev.logicalDotsPerInchChanged.disconnect(self._on_screen_or_dpi_changed)
+                        prev.availableGeometryChanged.disconnect(self._on_screen_or_dpi_changed)
+                    except Exception:
+                        pass
+                self._bound_dpi_screen = scr
+                scr.logicalDotsPerInchChanged.connect(self._on_screen_or_dpi_changed)
+                scr.availableGeometryChanged.connect(self._on_screen_or_dpi_changed)
+        except Exception:
+            pass
+
+    def _on_screen_or_dpi_changed(self, *_args):
+        self._bind_screen_dpi_signals()
+        if hasattr(self, "apply_window_constraints"):
+            self.apply_window_constraints()
+        if hasattr(self, "refresh_all_icons"):
+            self.refresh_all_icons()
+        if hasattr(self, "refresh_dynamic_icons"):
+            self.refresh_dynamic_icons()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._bind_screen_dpi_signals()
+        if sys.platform == "win32":
+            self._apply_windows_taskbar_icon()
+            from .app_utils_dialogs import apply_win32_dark_backdrop
+            apply_win32_dark_backdrop(self)
+        if getattr(self, "current_console", None) == "WELCOME" and hasattr(self, "_play_welcome_entrance"):
+            QTimer.singleShot(20, self._play_welcome_entrance)
+
+    def _play_hey_sound(self, from_dialog_open=False):
+        audio = getattr(self, "audio", None)
+        if audio is not None and hasattr(audio, "play_hey_sound"):
+            audio.play_hey_sound(from_dialog_open=from_dialog_open)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_F11 and bool(self.config.get("allow_resize", False)):
+            if self.isFullScreen():
+                self.showNormal()
+            else:
+                self.showFullScreen()
+            event.accept()
+            return
+        if event.key() == Qt.Key.Key_Escape and self.isFullScreen():
+            self.showNormal()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def _convert_markdown_to_html(self, text):
         if not text:
@@ -551,6 +683,24 @@ class FirmwareApp(DownloadManagerMixin, FirmwareAppUI, UiInteractionsMixin):
             except Exception:
                 pass
 
+    def _clear_update_spinner(self, expected_gen=None):
+        if expected_gen is not None and getattr(self, "_update_spinner_gen", 0) != expected_gen:
+            return
+        if hasattr(self, "lbl_update_spinner"):
+            self.lbl_update_spinner.clear()
+            self.lbl_update_spinner.setToolTip("")
+
+    def _set_update_spinner_icon(self, svg_bytes, tooltip="", auto_clear_ms=0):
+        if not hasattr(self, "lbl_update_spinner"):
+            return
+        gen = getattr(self, "_update_spinner_gen", 0) + 1
+        self._update_spinner_gen = gen
+        self.lbl_update_spinner.clear()
+        self.lbl_update_spinner.setPixmap(self.get_svg_pixmap(svg_bytes, 16, 16))
+        self.lbl_update_spinner.setToolTip(tooltip)
+        if auto_clear_ms > 0:
+            QTimer.singleShot(auto_clear_ms, lambda g=gen: self._clear_update_spinner(g))
+
     def start_update_check(self, auto=False, *args):
         if self.current_console == "WELCOME":
             return
@@ -567,16 +717,27 @@ class FirmwareApp(DownloadManagerMixin, FirmwareAppUI, UiInteractionsMixin):
         if hasattr(self, "btn_update"):
             self.btn_update.setEnabled(False)
         if hasattr(self, "lbl_update_spinner"):
+            self._update_spinner_gen = getattr(self, "_update_spinner_gen", 0) + 1
+            self.lbl_update_spinner.clear()
+            self.lbl_update_spinner.setToolTip("")
             self.lbl_update_spinner.setText("⠋")
             self.updater_spinner_timer.start(100)
 
         self.is_auto_check = auto
-        self.update_thread = UpdateCheckerThread()
+        self.update_thread = UpdateCheckerThread(user_initiated=not auto)
         self.update_thread.log_signal.connect(self._handle_updater_log)
         self.update_thread.finished_signal.connect(self.handle_update_check_result)
         self.update_thread.start()
 
     def handle_update_check_result(self, latest_stable, latest_prerelease, json_payload, is_target_prerelease, error_msg):
+        if getattr(self, "_python_dialog_open", False):
+            QTimer.singleShot(
+                300,
+                lambda: self.handle_update_check_result(
+                    latest_stable, latest_prerelease, json_payload, is_target_prerelease, error_msg
+                ),
+            )
+            return
         if getattr(self, "_eula_active", False):
             QTimer.singleShot(
                 300,
@@ -592,7 +753,9 @@ class FirmwareApp(DownloadManagerMixin, FirmwareAppUI, UiInteractionsMixin):
         if hasattr(self, "updater_spinner_timer"):
             self.updater_spinner_timer.stop()
         if hasattr(self, "lbl_update_spinner"):
-            self.lbl_update_spinner.setText("")
+            self._update_spinner_gen = getattr(self, "_update_spinner_gen", 0) + 1
+            self.lbl_update_spinner.clear()
+            self.lbl_update_spinner.setToolTip("")
         if hasattr(self, "btn_update"):
             self.btn_update.setEnabled(True)
 
@@ -612,25 +775,25 @@ class FirmwareApp(DownloadManagerMixin, FirmwareAppUI, UiInteractionsMixin):
                 except Exception:
                     pass
 
-            err_display = "❌ 403" if is_403 else "❌ "
             if hasattr(self, "lbl_update_spinner"):
-                self.lbl_update_spinner.setText(err_display)
                 if not sys.platform.startswith("linux"):
                     if hasattr(self, "pulse_anim") and self.pulse_anim:
                         self.pulse_anim.stop()
                     if hasattr(self, "opacity_effect") and self.opacity_effect:
                         self.opacity_effect.setOpacity(1.0)
-                QTimer.singleShot(
-                    6000,
-                    lambda: self.lbl_update_spinner.setText("") if self.lbl_update_spinner.text() == err_display else None
+                self._set_update_spinner_icon(
+                    ERROR_SVG,
+                    tooltip="HTTP 403" if is_403 else str(api_error),
+                    auto_clear_ms=6000,
                 )
 
             if not self.is_auto_check:
                 msg_box = QMessageBox(self)
                 msg_box.setWindowIcon(self.get_app_icon())
                 msg_box.setIcon(QMessageBox.Icon.Warning)
-                msg_box.setWindowTitle("Error")
-                msg_box.setText(f"Error:\n{api_error}")
+                msg_box.setWindowTitle(self.T("msg_error_title"))
+                msg_box.setText(str(api_error))
+                msg_box.addButton(self.T("btn_ok"), QMessageBox.ButtonRole.AcceptRole)
                 msg_box.exec()
             return
 
@@ -638,37 +801,32 @@ class FirmwareApp(DownloadManagerMixin, FirmwareAppUI, UiInteractionsMixin):
             releases = json.loads(json_payload) if isinstance(json_payload, str) else json_payload
         except Exception:
             releases = []
+        if not isinstance(releases, list):
+            releases = []
+        releases = [r for r in releases if isinstance(r, dict) and isinstance(r.get("tag_name"), str)]
 
         stable_rel_obj = None
-        prerelease_rel_obj = None
         for rel in releases:
             tag = rel.get("tag_name", "").strip().lstrip("v")
             if rel.get("prerelease", False):
                 if not latest_prerelease:
                     latest_prerelease = tag
-                if prerelease_rel_obj is None and tag == latest_prerelease:
-                    prerelease_rel_obj = rel
             else:
                 if not latest_stable:
                     latest_stable = tag
                 if stable_rel_obj is None and tag == latest_stable:
                     stable_rel_obj = rel
-            if stable_rel_obj and (prerelease_rel_obj or not latest_prerelease):
+            if stable_rel_obj and latest_prerelease:
                 break
 
         if not latest_stable and latest_prerelease:
             latest_stable = latest_prerelease
-            stable_rel_obj = prerelease_rel_obj
+            stable_rel_obj = next((r for r in releases if r.get("tag_name", "").strip().lstrip("v") == latest_stable), None)
 
         has_compat_stable = True
         if stable_rel_obj:
             asset, _ = find_compatible_asset(stable_rel_obj, is_frozen)
             has_compat_stable = (asset is not None)
-
-        has_compat_prerelease = True
-        if prerelease_rel_obj:
-            asset, _ = find_compatible_asset(prerelease_rel_obj, is_frozen)
-            has_compat_prerelease = (asset is not None)
 
         try:
             def parse_ver(v_str):
@@ -696,20 +854,15 @@ class FirmwareApp(DownloadManagerMixin, FirmwareAppUI, UiInteractionsMixin):
             has_valid_prerelease = False
 
         is_main_branch = current_parsed > stable_parsed
-        is_strictly_equal = current_parsed == stable_parsed
         update_available = current_parsed < latest_parsed
 
-        if update_available or is_main_branch or has_valid_prerelease:
-            self.lbl_update_spinner.setText("⚠️")
-            if not sys.platform.startswith("linux") and hasattr(self, "pulse_anim") and self.pulse_anim and self.pulse_anim.state() != QAbstractAnimation.State.Running:
-                self.pulse_anim.start()
-            QApplication.processEvents()
-        else:
-            self.lbl_update_spinner.setText("✔ ")
-            QTimer.singleShot(
-                5000,
-                lambda: self.lbl_update_spinner.setText("") if self.lbl_update_spinner.text() == "✔ " else None
-            )
+        if hasattr(self, "lbl_update_spinner"):
+            if update_available or is_main_branch or has_valid_prerelease:
+                self._set_update_spinner_icon(WARNING_SVG)
+                if not sys.platform.startswith("linux") and hasattr(self, "pulse_anim") and self.pulse_anim and self.pulse_anim.state() != QAbstractAnimation.State.Running:
+                    self.pulse_anim.start()
+            else:
+                self._set_update_spinner_icon(SUCCESS_SVG, auto_clear_ms=5000)
 
         if self.is_auto_check and not update_available and not is_main_branch:
             return
@@ -738,37 +891,24 @@ class FirmwareApp(DownloadManagerMixin, FirmwareAppUI, UiInteractionsMixin):
         dlg_layout.addWidget(lbl_msg)
 
         if not has_compat_stable:
+            incompat_row = QHBoxLayout()
+            incompat_row.setContentsMargins(0, 0, 0, 0)
+            incompat_row.setSpacing(6)
+            incompat_row.addStretch(1)
+            lbl_incompat_icon = QLabel()
+            lbl_incompat_icon.setPixmap(self.get_svg_pixmap(WARNING_SVG, 16, 16))
             lbl_incompat = QLabel(self.T("upd_err_no_compat_stable"))
             lbl_incompat.setWordWrap(True)
             lbl_incompat.setAlignment(Qt.AlignmentFlag.AlignCenter)
             lbl_incompat.setStyleSheet("color: #EF5350; font-size: 9.5pt; font-weight: bold;")
-            dlg_layout.addWidget(lbl_incompat)
+            incompat_row.addWidget(lbl_incompat_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+            incompat_row.addWidget(lbl_incompat, 0, Qt.AlignmentFlag.AlignVCenter)
+            incompat_row.addStretch(1)
+            dlg_layout.addLayout(incompat_row)
 
         btn_layout = QHBoxLayout()
-        btn_view_all = QPushButton(self.T("btn_view_releases"))
-        btn_view_all.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-
-        btn_action = QPushButton()
-        btn_action.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-
-        if not has_compat_stable:
-            btn_action.setEnabled(False)
-            btn_action.setText(self.T("btn_cant_install"))
-        else:
-            if update_available:
-                btn_action.setText(self.T("btn_install_update"))
-            elif is_main_branch:
-                btn_action.setText(self.T("btn_downgrade"))
-            else:
-                btn_action.setText(self.T("btn_reinstall"))
-
-        btn_prerelease = None
-        if has_valid_prerelease:
-            btn_prerelease = QPushButton(self.T("btn_install_prerelease").format(version=latest_prerelease))
-            btn_prerelease.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-            if not has_compat_prerelease:
-                btn_prerelease.setEnabled(False)
-                btn_prerelease.setText(btn_prerelease.text() + self.T("tag_unavailable"))
+        btn_updater = QPushButton(self.T("btn_launch_updater"))
+        btn_updater.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
 
         btn_cancel = QPushButton(self.T("btn_cancel"))
         btn_cancel.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
@@ -824,12 +964,12 @@ class FirmwareApp(DownloadManagerMixin, FirmwareAppUI, UiInteractionsMixin):
                         background: #2D2D36;
                         width: 18px;
                         margin: 22px 0 22px 0;
-                        border-radius: 6px;
+                        border-radius: 8px;
                     }}
                     QScrollBar::handle:vertical {{
                         background: {current_hex};
                         min-height: 40px;
-                        border-radius: 6px;
+                        border-radius: 8px;
                     }}
                     QScrollBar::add-line:vertical {{
                         border: none;
@@ -837,7 +977,7 @@ class FirmwareApp(DownloadManagerMixin, FirmwareAppUI, UiInteractionsMixin):
                         height: 22px;
                         subcontrol-position: bottom;
                         subcontrol-origin: margin;
-                        border-radius: 6px;
+                        border-radius: 8px;
                     }}
                     QScrollBar::sub-line:vertical {{
                         border: none;
@@ -845,7 +985,7 @@ class FirmwareApp(DownloadManagerMixin, FirmwareAppUI, UiInteractionsMixin):
                         height: 22px;
                         subcontrol-position: top;
                         subcontrol-origin: margin;
-                        border-radius: 6px;
+                        border-radius: 8px;
                     }}
                     QScrollBar::add-line:vertical:hover, QScrollBar::sub-line:vertical:hover,
                     QScrollBar::add-line:vertical:pressed, QScrollBar::sub-line:vertical:pressed {{
@@ -877,7 +1017,7 @@ class FirmwareApp(DownloadManagerMixin, FirmwareAppUI, UiInteractionsMixin):
                         background-color: #2D2D36;
                         color: #FFFFFF;
                         border: 1px solid #4A4A55;
-                        border-radius: 6px;
+                        border-radius: 8px;
                         padding: 8px 16px;
                         font-weight: bold;
                     }}
@@ -896,10 +1036,7 @@ class FirmwareApp(DownloadManagerMixin, FirmwareAppUI, UiInteractionsMixin):
                         border: 1px solid #3A3A45;
                     }}
                 """
-                btn_view_all.setStyleSheet(btn_css)
-                btn_action.setStyleSheet(btn_css)
-                if btn_prerelease:
-                    btn_prerelease.setStyleSheet(btn_css)
+                btn_updater.setStyleSheet(btn_css)
                 btn_cancel.setStyleSheet(btn_css)
 
             update_dynamic_colors()
@@ -925,7 +1062,7 @@ class FirmwareApp(DownloadManagerMixin, FirmwareAppUI, UiInteractionsMixin):
                     background-color: #2D2D36;
                     color: #FFFFFF;
                     border: 1px solid #4A4A55;
-                    border-radius: 6px;
+                    border-radius: 8px;
                     padding: 8px 16px;
                     font-weight: bold;
                 }}
@@ -944,10 +1081,7 @@ class FirmwareApp(DownloadManagerMixin, FirmwareAppUI, UiInteractionsMixin):
                     border: 1px solid #3A3A45;
                 }}
             """
-            btn_view_all.setStyleSheet(btn_css)
-            btn_action.setStyleSheet(btn_css)
-            if btn_prerelease:
-                btn_prerelease.setStyleSheet(btn_css)
+            btn_updater.setStyleSheet(btn_css)
             btn_cancel.setStyleSheet(btn_css)
 
             lbl_no_change = QLabel(self.T("lbl_no_changelog"))
@@ -955,13 +1089,14 @@ class FirmwareApp(DownloadManagerMixin, FirmwareAppUI, UiInteractionsMixin):
             lbl_no_change.setAlignment(Qt.AlignmentFlag.AlignCenter)
             dlg_layout.addWidget(lbl_no_change, 1)
 
-        def run_updater_pipeline(target_mode="stable"):
+        def run_updater_pipeline():
             if getattr(self, "worker", None) is not None and self.worker.isRunning():
                 block_box = QMessageBox(dialog)
                 block_box.setWindowIcon(self.get_app_icon())
                 block_box.setIcon(QMessageBox.Icon.Information)
                 block_box.setWindowTitle(self.T("close_blocked_title"))
                 block_box.setText(self.T("close_blocked_msg"))
+                block_box.addButton(self.T("btn_ok"), QMessageBox.ButtonRole.AcceptRole)
                 block_box.exec()
                 return
 
@@ -981,33 +1116,7 @@ class FirmwareApp(DownloadManagerMixin, FirmwareAppUI, UiInteractionsMixin):
             save_config(self.config)
             self._is_restarting = True
 
-            clean_env = os.environ.copy()
-            clean_env.pop("_MEIPASS2", None)
-            clean_env.pop("_MEIPASS", None)
-            clean_env.pop("APPDIR", None)
-            clean_env.pop("OWD", None)
-            clean_env.pop("ARGV0", None)
-
-            if sys.platform.startswith("linux"):
-                clean_env.pop("LD_LIBRARY_PATH", None)
-                clean_env.pop("LD_LIBRARY_PATH_ORIG", None)
-                clean_env.pop("LD_PRELOAD", None)
-                clean_env.pop("QT_PLUGIN_PATH", None)
-                clean_env.pop("QML2_IMPORT_PATH", None)
-                clean_env.pop("PYTHONPATH", None)
-                clean_env.pop("PYTHONHOME", None)
-                clean_env.pop("PYINSTALLER_RESET_ENVIRONMENT", None)
-                for env_key in ("PATH", "XDG_DATA_DIRS", "GI_TYPELIB_PATH", "GST_PLUGIN_SYSTEM_PATH", "GST_PLUGIN_PATH"):
-                    if env_key in clean_env:
-                        filtered = [
-                            p for p in clean_env[env_key].split(os.pathsep)
-                            if p and not p.startswith(("/tmp/.mount_", "/tmp/_MEI", "/tmp/appimage_extracted_"))
-                        ]
-                        if filtered:
-                            clean_env[env_key] = os.pathsep.join(filtered)
-                        else:
-                            clean_env.pop(env_key, None)
-                clean_env["APPIMAGE_EXTRACT_AND_RUN"] = "1"
+            clean_env = build_clean_subprocess_env(set_appimage_extract=True)
 
             if hasattr(self, "app_lock") and self.app_lock.isLocked():
                 try:
@@ -1041,12 +1150,6 @@ class FirmwareApp(DownloadManagerMixin, FirmwareAppUI, UiInteractionsMixin):
                         pass
 
                 args = [current_exe, "--updater", "--install-dir", base_dir, "--original-target", orig_target]
-                if target_mode == "all":
-                    args.append("--view-all")
-                elif target_mode == "stable" and is_strictly_equal:
-                    args.append("--reinstall")
-                elif target_mode == "prerelease":
-                    args.append("--prerelease")
 
                 kwargs = {
                     "cwd": os.path.expanduser("~"),
@@ -1062,102 +1165,109 @@ class FirmwareApp(DownloadManagerMixin, FirmwareAppUI, UiInteractionsMixin):
                     if sys.platform.startswith("linux"):
                         kwargs["close_fds"] = True
 
-                if sys.platform.startswith("linux"):
-                    launched_ok = False
-                    error_reasons = []
-                    debug_log_path = os.path.join(str(APPDATA_DIR), "linux_updater_debug.log")
+                debug_log_path = os.path.join(str(APPDATA_DIR), "updater_debug.log")
 
-                    def _try_linux_updater_spawn(spawn_env, label):
+                def _verify_frozen_spawn(cmd_args, spawn_kwargs, label):
+                    log_file = None
+                    try:
+                        os.makedirs(str(APPDATA_DIR), exist_ok=True)
+                        log_file = open(debug_log_path, "w+", encoding="utf-8", errors="replace")
+                    except Exception:
                         log_file = None
-                        try:
-                            os.makedirs(str(APPDATA_DIR), exist_ok=True)
-                            log_file = open(debug_log_path, "w+", encoding="utf-8", errors="replace")
-                        except Exception:
-                            log_file = None
 
-                        local_kwargs = dict(kwargs)
-                        local_kwargs["env"] = spawn_env
+                    local_kwargs = dict(spawn_kwargs)
+                    if log_file is not None:
+                        local_kwargs["stdout"] = log_file
+                        local_kwargs["stderr"] = subprocess.STDOUT
+
+                    try:
+                        proc = subprocess.Popen(cmd_args, **local_kwargs)
+                        for _ in range(12):
+                            QApplication.processEvents()
+                            time.sleep(0.1)
+                            if proc.poll() is not None:
+                                break
+                        alive = (proc.poll() is None)
+                        if alive and sys.platform.startswith("linux"):
+                            alive = os.path.exists(f"/proc/{proc.pid}")
+                        if alive:
+                            if log_file is not None:
+                                try:
+                                    log_file.close()
+                                except Exception:
+                                    pass
+                            return True, ""
+                        rc = proc.returncode
+                        if rc == 0:
+                            if log_file is not None:
+                                try:
+                                    log_file.close()
+                                except Exception:
+                                    pass
+                            return True, ""
+                        out_txt = ""
                         if log_file is not None:
-                            local_kwargs["stdout"] = log_file
-                            local_kwargs["stderr"] = subprocess.STDOUT
-
-                        try:
-                            proc = subprocess.Popen(args, **local_kwargs)
-                            for _ in range(15):
-                                QApplication.processEvents()
-                                time.sleep(0.1)
-                                if proc.poll() is not None:
-                                    break
-                            if proc.poll() is None and os.path.exists(f"/proc/{proc.pid}"):
-                                if log_file is not None:
-                                    try:
-                                        log_file.close()
-                                    except Exception:
-                                        pass
-                                return True
-                            rc = proc.returncode
-                            out_txt = ""
-                            if log_file is not None:
-                                try:
-                                    log_file.flush()
-                                    log_file.seek(0)
-                                    out_txt = log_file.read().strip()
-                                    log_file.close()
-                                except Exception:
-                                    pass
-                            error_reasons.append(f"{label}: process exited prematurely with code {rc}.\nOutput:\n{out_txt or '<no output>'}")
-                            return False
-                        except Exception as exc:
-                            out_txt = ""
-                            if log_file is not None:
-                                try:
-                                    log_file.flush()
-                                    log_file.seek(0)
-                                    out_txt = log_file.read().strip()
-                                    log_file.close()
-                                except Exception:
-                                    pass
-                            error_reasons.append(f"{label}: exception {repr(exc)}.\nOutput:\n{out_txt or '<no output>'}")
-                            return False
-
-                    launched_ok = _try_linux_updater_spawn(clean_env, "Attempt 1 (APPIMAGE_EXTRACT_AND_RUN=1)")
-
-                    if not launched_ok:
-                        fallback_env = clean_env.copy()
-                        fallback_env.pop("APPIMAGE_EXTRACT_AND_RUN", None)
-                        launched_ok = _try_linux_updater_spawn(fallback_env, "Attempt 2 (Standard execution)")
-
-                    if not launched_ok:
-                        self._is_restarting = False
-                        if hasattr(self, "app_lock"):
                             try:
-                                self.app_lock.tryLock(100)
+                                log_file.flush()
+                                log_file.seek(0)
+                                out_txt = log_file.read().strip()
+                                log_file.close()
                             except Exception:
                                 pass
-                        details = (
-                            f"Unable to launch the update module.\n\n"
-                            f"Target executable: {current_exe} (exists={os.path.exists(current_exe)})\n"
-                            f"Command: {' '.join(args)}\n"
-                            f"APPIMAGE={os.environ.get('APPIMAGE')}\n"
-                            f"ORIGINAL_APPIMAGE={os.environ.get('ORIGINAL_APPIMAGE')}\n\n"
-                            + "\n\n".join(error_reasons)
-                        )
-                        err_box = QMessageBox(self)
-                        err_box.setWindowIcon(self.get_app_icon())
-                        err_box.setIcon(QMessageBox.Icon.Critical)
-                        err_box.setWindowTitle("Error")
-                        err_box.setText(details)
-                        err_box.exec()
-                        return
+                        return False, self.T("launch_exit_code").format(label=label, code=rc, output=out_txt or self.T("launch_no_output"))
+                    except Exception as exc:
+                        out_txt = ""
+                        if log_file is not None:
+                            try:
+                                log_file.flush()
+                                log_file.seek(0)
+                                out_txt = log_file.read().strip()
+                                log_file.close()
+                            except Exception:
+                                pass
+                        return False, self.T("launch_exception").format(label=label, error=repr(exc), output=out_txt or self.T("launch_no_output"))
 
-                    self.hide()
-                    QApplication.processEvents()
-                    time.sleep(0.15)
-                    self.close()
-                    QApplication.quit()
-                    sys.exit(0)
+                launched_ok = False
+                error_reasons = []
 
-                subprocess.Popen(args, **kwargs)
+                if sys.platform.startswith("linux"):
+                    launched_ok, err_msg = _verify_frozen_spawn(args, kwargs, self.T("launch_attempt").format(number=1))
+                    if not launched_ok:
+                        error_reasons.append(err_msg)
+                        fallback_env = clean_env.copy()
+                        fallback_env.pop("APPIMAGE_EXTRACT_AND_RUN", None)
+                        fallback_kwargs = dict(kwargs)
+                        fallback_kwargs["env"] = fallback_env
+                        launched_ok, err_msg_fb = _verify_frozen_spawn(args, fallback_kwargs, self.T("launch_attempt").format(number=2))
+                        if not launched_ok:
+                            error_reasons.append(err_msg_fb)
+                else:
+                    launched_ok, err_msg = _verify_frozen_spawn(args, kwargs, self.T("launch_attempt").format(number=1))
+                    if not launched_ok:
+                        error_reasons.append(err_msg)
+
+                if not launched_ok:
+                    self._is_restarting = False
+                    if hasattr(self, "app_lock"):
+                        try:
+                            self.app_lock.tryLock(100)
+                        except Exception:
+                            pass
+                    err_box = QMessageBox(self)
+                    err_box.setWindowIcon(self.get_app_icon())
+                    err_box.setIcon(QMessageBox.Icon.Critical)
+                    err_box.setWindowTitle(self.T("msg_error_title"))
+                    err_box.setText(self.T("upd_err_launch"))
+                    err_box.setDetailedText("\n\n".join(
+                        [self.T("launch_fail_details").format(target=current_exe, command=" ".join(args))] + error_reasons
+                    ))
+                    err_box.addButton(self.T("btn_ok"), QMessageBox.ButtonRole.AcceptRole)
+                    err_box.exec()
+                    return
+
+                self.hide()
+                QApplication.processEvents()
+                time.sleep(0.15)
                 self.close()
                 QApplication.quit()
                 sys.exit(0)
@@ -1177,205 +1287,144 @@ class FirmwareApp(DownloadManagerMixin, FirmwareAppUI, UiInteractionsMixin):
                 main_script = os.path.join(base_dir, "run_TriCoreDownloader.py")
                 orig_target = main_script if os.path.exists(main_script) else os.path.abspath(sys.argv[0])
 
-                plan_a_success = False
-                error_reasons = []
-                debug_log_path = os.path.join(appdata_dir, "linux_updater_debug.log")
-
                 try:
                     shutil.copy2(updater_script, temp_updater)
                     for _ in range(10):
                         if os.path.exists(temp_updater) and os.path.getsize(temp_updater) > 0:
                             break
                         time.sleep(0.05)
+                except Exception:
+                    pass
 
-                    args = [sys.executable, temp_updater, "--install-dir", base_dir, "--original-target", orig_target]
-                    if target_mode == "all":
-                        args.append("--view-all")
-                    elif target_mode == "stable" and is_strictly_equal:
-                        args.append("--reinstall")
-                    elif target_mode == "prerelease":
-                        args.append("--prerelease")
-
-                    kwargs = {
-                        "cwd": base_dir,
-                        "env": clean_env,
-                        "stdin": subprocess.DEVNULL,
-                        "stdout": subprocess.DEVNULL,
-                        "stderr": subprocess.DEVNULL,
-                    }
-                    if os.name == "nt":
-                        kwargs["creationflags"] = 0x00000008 | 0x00000200
-                    else:
-                        kwargs["start_new_session"] = True
-                        if sys.platform.startswith("linux"):
-                            kwargs["close_fds"] = True
-
+                kwargs = {
+                    "cwd": os.path.expanduser("~"),
+                    "env": clean_env,
+                    "stdin": subprocess.DEVNULL,
+                    "stdout": subprocess.DEVNULL,
+                    "stderr": subprocess.DEVNULL,
+                }
+                if os.name == "nt":
+                    kwargs["creationflags"] = 0x00000008 | 0x00000200
+                else:
+                    kwargs["start_new_session"] = True
                     if sys.platform.startswith("linux"):
-                        log_file = None
-                        try:
-                            log_file = open(debug_log_path, "w+", encoding="utf-8", errors="replace")
-                            kwargs["stdout"] = log_file
-                            kwargs["stderr"] = subprocess.STDOUT
-                        except Exception:
-                            log_file = None
+                        kwargs["close_fds"] = True
 
-                        proc = subprocess.Popen(args, **kwargs)
+                debug_log_path = os.path.join(appdata_dir, "updater_debug.log")
+
+                def _verify_script_spawn(target_py, label):
+                    log_file = None
+                    try:
+                        os.makedirs(appdata_dir, exist_ok=True)
+                        log_file = open(debug_log_path, "w+", encoding="utf-8", errors="replace")
+                    except Exception:
+                        log_file = None
+
+                    local_kwargs = dict(kwargs)
+                    if log_file is not None:
+                        local_kwargs["stdout"] = log_file
+                        local_kwargs["stderr"] = subprocess.STDOUT
+
+                    cmd_args = [sys.executable, target_py, "--install-dir", base_dir, "--original-target", orig_target]
+
+                    try:
+                        proc = subprocess.Popen(cmd_args, **local_kwargs)
                         for _ in range(12):
                             QApplication.processEvents()
                             time.sleep(0.1)
                             if proc.poll() is not None:
                                 break
-                        if proc.poll() is None and os.path.exists(f"/proc/{proc.pid}"):
-                            plan_a_success = True
+                        alive = (proc.poll() is None)
+                        if alive and sys.platform.startswith("linux"):
+                            alive = os.path.exists(f"/proc/{proc.pid}")
+                        if alive:
                             if log_file is not None:
                                 try:
                                     log_file.close()
                                 except Exception:
                                     pass
-                        else:
-                            out_txt = ""
+                            return True, ""
+                        rc = proc.returncode
+                        if rc == 0:
                             if log_file is not None:
                                 try:
-                                    log_file.flush()
-                                    log_file.seek(0)
-                                    out_txt = log_file.read().strip()
                                     log_file.close()
                                 except Exception:
                                     pass
-                            error_reasons.append(f"Plan A (TempUpdater.py) exited with code {proc.returncode}.\nOutput:\n{out_txt or '<no output>'}")
-                    else:
-                        proc = subprocess.Popen(args, **kwargs)
-                        time.sleep(0.4)
-                        if proc.poll() is None:
-                            plan_a_success = True
-                except Exception as exc:
-                    plan_a_success = False
-                    error_reasons.append(f"Plan A exception: {repr(exc)}")
+                            return True, ""
+                        out_txt = ""
+                        if log_file is not None:
+                            try:
+                                log_file.flush()
+                                log_file.seek(0)
+                                out_txt = log_file.read().strip()
+                                log_file.close()
+                            except Exception:
+                                pass
+                        return False, self.T("launch_exit_code").format(label=label, code=rc, output=out_txt or self.T("launch_no_output"))
+                    except Exception as exc:
+                        out_txt = ""
+                        if log_file is not None:
+                            try:
+                                log_file.flush()
+                                log_file.seek(0)
+                                out_txt = log_file.read().strip()
+                                log_file.close()
+                            except Exception:
+                                pass
+                        return False, self.T("launch_exception").format(label=label, error=repr(exc), output=out_txt or self.T("launch_no_output"))
 
-                if not plan_a_success:
-                    args = [sys.executable, updater_script, "--install-dir", base_dir, "--original-target", orig_target]
-                    if target_mode == "all":
-                        args.append("--view-all")
-                    elif target_mode == "stable" and is_strictly_equal:
-                        args.append("--reinstall")
-                    elif target_mode == "prerelease":
-                        args.append("--prerelease")
+                error_reasons = []
+                target_script = temp_updater if os.path.exists(temp_updater) and os.path.getsize(temp_updater) > 0 else updater_script
+                launched_ok, err_msg = _verify_script_spawn(target_script, self.T("launch_attempt").format(number=1))
+                if not launched_ok:
+                    error_reasons.append(err_msg)
+                    if target_script != updater_script:
+                        launched_ok, err_msg_b = _verify_script_spawn(updater_script, self.T("launch_attempt").format(number=2))
+                        if not launched_ok:
+                            error_reasons.append(err_msg_b)
 
-                    kwargs = {
-                        "cwd": base_dir,
-                        "env": clean_env,
-                        "stdin": subprocess.DEVNULL,
-                        "stdout": subprocess.DEVNULL,
-                        "stderr": subprocess.DEVNULL,
-                    }
-                    if os.name == "nt":
-                        kwargs["creationflags"] = 0x00000008 | 0x00000200
-                    else:
-                        kwargs["start_new_session"] = True
-                        if sys.platform.startswith("linux"):
-                            kwargs["close_fds"] = True
-
-                    if sys.platform.startswith("linux"):
-                        log_file = None
+                if not launched_ok:
+                    self._is_restarting = False
+                    if hasattr(self, "app_lock"):
                         try:
-                            log_file = open(debug_log_path, "w+", encoding="utf-8", errors="replace")
-                            kwargs["stdout"] = log_file
-                            kwargs["stderr"] = subprocess.STDOUT
+                            self.app_lock.tryLock(100)
                         except Exception:
-                            log_file = None
+                            pass
+                    err_box = QMessageBox(self)
+                    err_box.setWindowIcon(self.get_app_icon())
+                    err_box.setIcon(QMessageBox.Icon.Critical)
+                    err_box.setWindowTitle(self.T("msg_error_title"))
+                    err_box.setText(self.T("upd_err_launch"))
+                    err_box.setDetailedText("\n\n".join(
+                        [self.T("launch_fail_details").format(target=target_script, command=f"{sys.executable} {target_script}")] + error_reasons
+                    ))
+                    err_box.addButton(self.T("btn_ok"), QMessageBox.ButtonRole.AcceptRole)
+                    err_box.exec()
+                    return
 
-                        try:
-                            proc_b = subprocess.Popen(args, **kwargs)
-                            for _ in range(12):
-                                QApplication.processEvents()
-                                time.sleep(0.1)
-                                if proc_b.poll() is not None:
-                                    break
-                            if proc_b.poll() is not None:
-                                out_txt = ""
-                                if log_file is not None:
-                                    try:
-                                        log_file.flush()
-                                        log_file.seek(0)
-                                        out_txt = log_file.read().strip()
-                                        log_file.close()
-                                    except Exception:
-                                        pass
-                                error_reasons.append(f"Plan B (Updater.py) exited with code {proc_b.returncode}.\nOutput:\n{out_txt or '<no output>'}")
-                                self._is_restarting = False
-                                if hasattr(self, "app_lock"):
-                                    try:
-                                        self.app_lock.tryLock(100)
-                                    except Exception:
-                                        pass
-                                details = (
-                                    f"Unable to launch the update module.\n\n"
-                                    f"Command: {' '.join(args)}\n\n"
-                                    + "\n\n".join(error_reasons)
-                                )
-                                err_box = QMessageBox(self)
-                                err_box.setWindowIcon(self.get_app_icon())
-                                err_box.setIcon(QMessageBox.Icon.Critical)
-                                err_box.setWindowTitle("Error")
-                                err_box.setText(details)
-                                err_box.exec()
-                                return
-                            if log_file is not None:
-                                try:
-                                    log_file.close()
-                                except Exception:
-                                    pass
-                        except Exception as exc:
-                            error_reasons.append(f"Plan B exception: {repr(exc)}")
-                            self._is_restarting = False
-                            if hasattr(self, "app_lock"):
-                                try:
-                                    self.app_lock.tryLock(100)
-                                except Exception:
-                                    pass
-                            details = (
-                                f"Unable to launch the update module.\n\n"
-                                f"Command: {' '.join(args)}\n\n"
-                                + "\n\n".join(error_reasons)
-                            )
-                            err_box = QMessageBox(self)
-                            err_box.setWindowIcon(self.get_app_icon())
-                            err_box.setIcon(QMessageBox.Icon.Critical)
-                            err_box.setWindowTitle("Error")
-                            err_box.setText(details)
-                            err_box.exec()
-                            return
-                    else:
-                        subprocess.Popen(args, **kwargs)
-
-                if sys.platform.startswith("linux"):
-                    self.hide()
-                    QApplication.processEvents()
-                    time.sleep(0.15)
-
+                self.hide()
+                QApplication.processEvents()
+                time.sleep(0.15)
                 self.close()
                 QApplication.quit()
+                sys.exit(0)
             else:
                 self._is_restarting = False
                 crit_box = QMessageBox(dialog)
                 crit_box.setWindowIcon(self.get_app_icon())
                 crit_box.setIcon(QMessageBox.Icon.Critical)
-                crit_box.setWindowTitle("Error")
-                crit_box.setText(f"Unable to launch the update module:\nUpdater.py script not found in {base_dir}")
+                crit_box.setWindowTitle(self.T("msg_error_title"))
+                crit_box.setText(self.T("upd_err_missing_script").format(base_dir))
+                crit_box.addButton(self.T("btn_ok"), QMessageBox.ButtonRole.AcceptRole)
                 crit_box.exec()
 
-        btn_view_all.clicked.connect(lambda *args: run_updater_pipeline(target_mode="all"))
-        btn_action.clicked.connect(lambda *args: run_updater_pipeline(target_mode="stable"))
-        if btn_prerelease:
-            btn_prerelease.clicked.connect(lambda *args: run_updater_pipeline(target_mode="prerelease"))
+        btn_updater.clicked.connect(lambda *args: run_updater_pipeline())
         btn_cancel.clicked.connect(dialog.reject)
 
-        btn_layout.addWidget(btn_view_all)
-        btn_layout.addStretch(1)
-        btn_layout.addWidget(btn_action)
-        if btn_prerelease:
-            btn_layout.addWidget(btn_prerelease)
         btn_layout.addWidget(btn_cancel)
+        btn_layout.addStretch(1)
+        btn_layout.addWidget(btn_updater)
 
         dlg_layout.addLayout(btn_layout)
         dialog.exec()
@@ -1390,6 +1439,7 @@ class FirmwareApp(DownloadManagerMixin, FirmwareAppUI, UiInteractionsMixin):
             msg_box.setIcon(QMessageBox.Icon.Information)
             msg_box.setWindowTitle(self.T("close_blocked_title"))
             msg_box.setText(self.T("close_blocked_msg"))
+            msg_box.addButton(self.T("btn_ok"), QMessageBox.ButtonRole.AcceptRole)
             msg_box.exec()
             return
 
@@ -1411,6 +1461,31 @@ class FirmwareApp(DownloadManagerMixin, FirmwareAppUI, UiInteractionsMixin):
             save_config(self.config)
             self.close()
 
+    def _purge_process_memory(self):
+        try:
+            gc.collect(1)
+        except Exception:
+            pass
+
+        try:
+            worker = getattr(self, "worker", None)
+            if worker is not None and worker.isRunning():
+                return
+        except Exception:
+            return
+
+        try:
+            if sys.platform.startswith("linux"):
+                libc = ctypes.CDLL("libc.so.6")
+                if hasattr(libc, "malloc_trim"):
+                    libc.malloc_trim(0)
+            elif sys.platform == "darwin":
+                libsys = ctypes.CDLL(None)
+                if hasattr(libsys, "malloc_zone_pressure_relief"):
+                    libsys.malloc_zone_pressure_relief(None, 0)
+        except Exception:
+            pass
+
     def closeEvent(self, event):
         if getattr(self, "worker", None) is not None and self.worker.isRunning() and not getattr(self, "_is_restarting", False):
             msg_box = QMessageBox(self)
@@ -1418,12 +1493,20 @@ class FirmwareApp(DownloadManagerMixin, FirmwareAppUI, UiInteractionsMixin):
             msg_box.setIcon(QMessageBox.Icon.Information)
             msg_box.setWindowTitle(self.T("close_blocked_title"))
             msg_box.setText(self.T("close_blocked_msg"))
+            msg_box.addButton(self.T("btn_ok"), QMessageBox.ButtonRole.AcceptRole)
             msg_box.exec()
             event.ignore()
         else:
+            try:
+                from .app_utils_dialogs import flush_windows_clipboard
+                flush_windows_clipboard()
+            except Exception:
+                pass
             if not getattr(self, "_is_restarting", False):
                 save_config(self.config)
                 self.perform_security_cleanup()
+            if hasattr(self, "_gc_timer"):
+                self._gc_timer.stop()
             if hasattr(self, "audio") and hasattr(self.audio, "cleanup"):
                 try:
                     self.audio.cleanup()
@@ -1441,12 +1524,16 @@ class UpdateCheckerThread(QThread):
     finished_signal = pyqtSignal(str, str, str, bool, str)
     log_signal = pyqtSignal(str)
 
+    def __init__(self, user_initiated=False):
+        super().__init__()
+        self.user_initiated = user_initiated
+
     def run(self):
         url = "https://api.github.com/repos/JeremKOYTB/TriCoreDownloader/releases"
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "TriCoreDownloader-Main"})
-            with _urlopen_safe(req, timeout=10) as response:
-                raw_data = response.read().decode("utf-8")
+            with net_security.urlopen(req, timeout=10, user_initiated=self.user_initiated) as response:
+                raw_data = response.read(16 * 1024 * 1024).decode("utf-8")
                 releases = json.loads(raw_data)
 
             if not releases:
@@ -1484,7 +1571,7 @@ class UpdateCheckerThread(QThread):
             self.finished_signal.emit(latest_stable, latest_prerelease, raw_data, is_target_prerelease, "")
 
         except urllib.error.HTTPError as he:
-            err_details = f"HTTP Error {he.code}: {he.reason}"
+            err_details = _T("err_http_status").format(he.code, he.reason)
             raw_body = ""
             try:
                 raw_body = he.read().decode("utf-8", errors="ignore")

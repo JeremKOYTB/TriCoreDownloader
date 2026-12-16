@@ -1,7 +1,6 @@
 import os
 import sys
 import platform
-import subprocess
 from pathlib import Path
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QScrollArea, QFrame,
@@ -11,7 +10,7 @@ from PyQt6.QtCore import Qt
 
 from .ui_tabs_settings_paths import UiTabsSettingsPathsMixin
 from .ui_tabs_settings_app import UiTabsSettingsAppMixin
-from .config import IS_STORE_PYTHON
+from .config import IS_STORE_PYTHON, is_macos_apple_silicon
 
 TARGET_MODES = {"NX": 0, "CTR": 1, "CAFE": 2}
 PY_VER_STR = f"Python {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
@@ -27,6 +26,8 @@ SCROLL_STYLE = """
 
 
 def _set_vis(widget, state):
+    if widget is not None and not state and widget.property("tcdKeepVisible"):
+        return
     if widget is not None and (not widget.isHidden()) != state:
         widget.setVisible(state)
 
@@ -45,30 +46,7 @@ def _detect_os_and_arch(unknown_label="Unknown"):
     arch_name = unknown_label
 
     if sys.platform == "darwin":
-        is_arm = raw_mach.startswith("arm64") or raw_mach.startswith("aarch64")
-        if not is_arm and hasattr(os, "uname"):
-            try:
-                u_m = (os.uname().machine or "").strip().lower()
-                if u_m.startswith("arm64") or u_m.startswith("aarch64"):
-                    is_arm = True
-            except Exception:
-                pass
-        if not is_arm:
-            for sysctl_key in ("hw.optional.arm64", "sysctl.proc_translated"):
-                try:
-                    res = subprocess.run(
-                        ["sysctl", "-n", sysctl_key],
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.DEVNULL,
-                        text=True,
-                        timeout=1,
-                    )
-                    if res.stdout.strip() == "1":
-                        is_arm = True
-                        break
-                except Exception:
-                    pass
-        if is_arm:
+        if is_macos_apple_silicon():
             arch_name = "arm64 / Apple Silicon"
         elif raw_mach in ("x86_64", "amd64", "x64"):
             arch_name = "x64 / Intel"
@@ -100,7 +78,7 @@ def _detect_os_and_arch(unknown_label="Unknown"):
 class UiTabsSettingsMixin(UiTabsSettingsPathsMixin, UiTabsSettingsAppMixin):
     def setup_settings_tab(self):
         main_tab_layout = QVBoxLayout(self.tab_settings)
-        main_tab_layout.setContentsMargins(24, 16, 16, 16)
+        main_tab_layout.setContentsMargins(16, 16, 16, 16)
         main_tab_layout.setSpacing(16)
 
         self.settings_scroll = QScrollArea()
@@ -141,10 +119,6 @@ class UiTabsSettingsMixin(UiTabsSettingsPathsMixin, UiTabsSettingsAppMixin):
             self.input_boot9.setText(self.config.get("boot9_path", ""))
         if hasattr(self, "input_otp"):
             self.input_otp.setText(self.config.get("otp_path", ""))
-        if hasattr(self, "input_aria2c"):
-            self.input_aria2c.setText(self.config.get("aria2c_path", ""))
-        if hasattr(self, "input_openssl"):
-            self.input_openssl.setText(self.config.get("openssl_path", ""))
 
         if hasattr(self, "chk_adv_mode"):
             self.chk_adv_mode.setChecked(bool(self.config.get("advanced_mode", False)))
@@ -156,12 +130,15 @@ class UiTabsSettingsMixin(UiTabsSettingsPathsMixin, UiTabsSettingsAppMixin):
             self.chk_exfat.setChecked(bool(self.config.get("exclude_exfat", False)))
         if hasattr(self, "chk_resize"):
             self.chk_resize.setChecked(bool(self.config.get("allow_resize", False)))
-        if hasattr(self, "chk_auto_save"):
-            self.chk_auto_save.setChecked(bool(self.config.get("auto_save", False)))
         if hasattr(self, "chk_use_aria2c"):
             self.chk_use_aria2c.setChecked(bool(self.config.get("use_aria2c", False)))
+        if hasattr(self, "chk_cafe_show_pre"):
+            self.chk_cafe_show_pre.setChecked(bool(self.config.get("cafe_show_pre", False)))
+        if hasattr(self, "chk_ctr_other_regions"):
+            self.chk_ctr_other_regions.setChecked(bool(self.config.get("ctr_show_other_regions", False)))
 
-        lang = str(self.config.get("lang") or "EN").upper()
+        from .Languages.locales import config_code
+        lang = config_code(self.config.get("lang"))
         if hasattr(self, "combo_lang"):
             idx_lang = self.combo_lang.findData(lang)
             if idx_lang >= 0:
@@ -192,6 +169,8 @@ class UiTabsSettingsMixin(UiTabsSettingsPathsMixin, UiTabsSettingsAppMixin):
                     policy = QSizePolicy.Policy.Preferred if i == target_idx else QSizePolicy.Policy.Ignored
                     page.setSizePolicy(policy, policy)
                 self.paths_stack.setCurrentIndex(target_idx)
+                if hasattr(self, "animate_widget_fade"):
+                    self.animate_widget_fade(self.paths_stack.widget(target_idx), 160)
 
         nx_widgets = [
             "lbl_hactool", "input_hactool", "btn_browse_hactool", "btn_auto_hactool", "btn_help_hactool",
@@ -214,8 +193,53 @@ class UiTabsSettingsMixin(UiTabsSettingsPathsMixin, UiTabsSettingsAppMixin):
 
         effective_adv = bool(self.chk_adv_mode.isChecked()) if hasattr(self, "chk_adv_mode") else False
         is_nx = (mode == "NX")
+        is_cafe = (mode == "CAFE")
+        is_ctr = (mode == "CTR")
 
-        _set_vis(getattr(self, "adv_options_widget", None), effective_adv)
+        show_aria = bool(effective_adv)
+        if hasattr(self, "adv_grid") and hasattr(self, "cont_aria2c"):
+            self.adv_grid.removeWidget(self.cont_aria2c)
+            if hasattr(self, "cont_exfat"):
+                self.adv_grid.removeWidget(self.cont_exfat)
+            if hasattr(self, "cont_hide_warn"):
+                self.adv_grid.removeWidget(self.cont_hide_warn)
+            if hasattr(self, "cont_cafe_show_pre"):
+                self.adv_grid.removeWidget(self.cont_cafe_show_pre)
+            if hasattr(self, "cont_ctr_other_regions"):
+                self.adv_grid.removeWidget(self.cont_ctr_other_regions)
+
+            if is_nx:
+                if effective_adv:
+                    self._nx_aria_below = bool(hasattr(self, "chk_adv_logs") and self.chk_adv_logs.isChecked())
+                aria_below = getattr(self, "_nx_aria_below", False)
+                if hasattr(self, "cont_exfat"):
+                    self.adv_grid.addWidget(self.cont_exfat, 1, 0)
+                if hasattr(self, "cont_hide_warn"):
+                    self.adv_grid.addWidget(self.cont_hide_warn, 1, 1)
+                if aria_below:
+                    self.adv_grid.addWidget(self.cont_aria2c, 2, 0, 1, 2)
+                else:
+                    self.adv_grid.addWidget(self.cont_aria2c, 1, 1)
+                self.adv_grid.setRowMinimumHeight(1, 42)
+                self.adv_grid.setRowMinimumHeight(2, 42 if aria_below else 0)
+            elif is_cafe and hasattr(self, "cont_cafe_show_pre"):
+                self.adv_grid.addWidget(self.cont_aria2c, 1, 0)
+                self.adv_grid.addWidget(self.cont_cafe_show_pre, 1, 1)
+                self.adv_grid.setRowMinimumHeight(1, 42)
+                self.adv_grid.setRowMinimumHeight(2, 0)
+            elif is_ctr and hasattr(self, "cont_ctr_other_regions"):
+                self.adv_grid.addWidget(self.cont_aria2c, 1, 0)
+                self.adv_grid.addWidget(self.cont_ctr_other_regions, 1, 1)
+                self.adv_grid.setRowMinimumHeight(1, 42)
+                self.adv_grid.setRowMinimumHeight(2, 0)
+            else:
+                self.adv_grid.addWidget(self.cont_aria2c, 1, 0, 1, 2)
+                self.adv_grid.setRowMinimumHeight(1, 42)
+                self.adv_grid.setRowMinimumHeight(2, 0)
+
+        _adv_w = getattr(self, "adv_options_widget", None)
+        if effective_adv or not getattr(_adv_w, "_tcd_closing", False):
+            _set_vis(_adv_w, effective_adv)
         _set_vis(getattr(self, "cont_resize", None), effective_adv)
         _set_vis(getattr(self, "cont_exfat", None), effective_adv and is_nx)
         _set_vis(getattr(self, "cont_adv_logs", None), effective_adv)
@@ -223,22 +247,31 @@ class UiTabsSettingsMixin(UiTabsSettingsPathsMixin, UiTabsSettingsAppMixin):
         show_hide_warn = bool(effective_adv and is_nx and hasattr(self, "chk_adv_logs") and self.chk_adv_logs.isChecked())
         _set_vis(getattr(self, "cont_hide_warn", None), show_hide_warn)
 
-        show_aria = bool(effective_adv and is_nx)
-        show_aria_options = bool(show_aria and hasattr(self, "chk_use_aria2c") and self.chk_use_aria2c.isChecked())
-
-        _set_vis(getattr(self, "sep_nx", None), show_aria)
         _set_vis(getattr(self, "cont_aria2c", None), show_aria)
-        _set_vis(getattr(self, "btn_auto_detect_aria", None), show_aria_options)
-        _set_vis(getattr(self, "lbl_aria2c", None), show_aria_options)
-        _set_vis(getattr(self, "input_aria2c", None), show_aria_options)
-        _set_vis(getattr(self, "widget_aria2c_btns", None), show_aria_options)
-        _set_vis(getattr(self, "lbl_openssl", None), show_aria_options)
-        _set_vis(getattr(self, "input_openssl", None), show_aria_options)
-        _set_vis(getattr(self, "widget_openssl_btns", None), show_aria_options)
-        _set_vis(getattr(self, "sep_nx_bot", None), show_aria)
+        _set_vis(getattr(self, "cont_cafe_show_pre", None), effective_adv and is_cafe)
+        _set_vis(getattr(self, "cont_ctr_other_regions", None), effective_adv and is_ctr)
+
+        if hasattr(self, "adv_wrapper"):
+            self.adv_wrapper.updateGeometry()
+        if hasattr(self, "adv_drawer"):
+            self.adv_drawer.updateGeometry()
+        if hasattr(self, "grp_app"):
+            self.grp_app.updateGeometry()
+        if hasattr(self, "settings_content"):
+            self.settings_content.updateGeometry()
 
         if hasattr(self, "paths_stack"):
             self.paths_stack.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.MinimumExpanding)
+
+        mode_l = mode.lower()
+        if hasattr(self, "chk_ask_open_folder"):
+            self.chk_ask_open_folder.blockSignals(True)
+            self.chk_ask_open_folder.setChecked(bool(self.config.get(f"ask_open_folder_{mode_l}", True)))
+            self.chk_ask_open_folder.blockSignals(False)
+        if hasattr(self, "chk_auto_open_folder"):
+            self.chk_auto_open_folder.blockSignals(True)
+            self.chk_auto_open_folder.setChecked(bool(self.config.get(f"auto_open_folder_{mode_l}", False)))
+            self.chk_auto_open_folder.blockSignals(False)
 
         out_key = f"output_dir_{mode.lower()}"
         current_out = self.config.get(out_key, self.config.get("output_dir", ""))
@@ -248,19 +281,19 @@ class UiTabsSettingsMixin(UiTabsSettingsPathsMixin, UiTabsSettingsAppMixin):
             self.input_output.blockSignals(False)
 
     def get_runtime_env_summary(self):
-        unknown_val = self.T("sys_unknown_val", "Unknown")
+        unknown_val = self.T("sys_unknown_val")
         os_name, arch_name = _detect_os_and_arch(unknown_val)
 
         is_frozen = bool(getattr(sys, "frozen", False))
         if is_frozen:
-            build_edition = self.T("sys_compiled_edition", "Compiled Edition")
+            build_edition = self.T("sys_compiled_edition")
         else:
-            build_edition = self.T("sys_source_edition", "Source Code Edition")
+            build_edition = self.T("sys_source_edition")
 
         py_edition = (
-            self.T("sys_store_edition", "Microsoft Store Edition")
+            self.T("sys_store_edition")
             if IS_STORE_PYTHON
-            else self.T("sys_standard_edition", "Standard Edition")
+            else self.T("sys_standard_edition")
         )
         return os_name, arch_name, build_edition, py_edition
 
@@ -277,7 +310,7 @@ class UiTabsSettingsMixin(UiTabsSettingsPathsMixin, UiTabsSettingsAppMixin):
             self._cached_save_dir = os.path.dirname(config_path)
 
         os_name, arch_name, build_edition, py_edition = self.get_runtime_env_summary()
-        save_loc_str = self.T("sys_save_location", "Emplacement de sauvegarde")
+        save_loc_str = self.T("sys_save_location")
 
         line1 = f"{os_name} ({arch_name}) • [{build_edition}] | {PY_VER_STR} ([{py_edition}])"
         line2 = f"{save_loc_str} : {self._cached_save_dir}"

@@ -11,9 +11,11 @@
   </defs>
   <rect width="128" height="128" rx="28" fill="url(#pcPlateDark)"/>
   <rect x="0.5" y="0.5" width="127" height="127" rx="27.5" fill="none" stroke="#454957" stroke-width="1"/>
-  <path d="M24 82 L24 98 A 8 8 0 0 0 32 106 L96 106 A 8 8 0 0 0 104 98 L104 82" fill="none" stroke="url(#pcTraySolid)" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M64 20 L64 42" stroke="#FF3E3E" stroke-width="16" stroke-linecap="round"/>
-  <path d="M64 42 L64 64" stroke="#00A2E8" stroke-width="16" stroke-linecap="round"/>
-  <path d="M64 64 L64 78" stroke="#C4A1FF" stroke-width="16" stroke-linecap="round"/>
-  <path d="M38 64 L64 90 L90 64" fill="none" stroke="#C4A1FF" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/>
+  <g transform="translate(0 1.5)">
+    <path d="M24 82 L24 98 A 8 8 0 0 0 32 106 L96 106 A 8 8 0 0 0 104 98 L104 82" fill="none" stroke="url(#pcTraySolid)" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M64 20 L64 42" stroke="#FF3E3E" stroke-width="16" stroke-linecap="round"/>
+    <path d="M64 42 L64 64" stroke="#00A2E8" stroke-width="16" stroke-linecap="round"/>
+    <path d="M64 64 L64 78" stroke="#C4A1FF" stroke-width="16" stroke-linecap="round"/>
+    <path d="M38 64 L64 90 L90 64" fill="none" stroke="#C4A1FF" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
 </svg>

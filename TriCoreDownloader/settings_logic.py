@@ -6,32 +6,35 @@ import ctypes
 import random
 import logging
 import subprocess
-from shutil import which
 from pathlib import Path
 
 from PyQt6.QtWidgets import (
     QMessageBox, QFileDialog, QDialog, QVBoxLayout, QLabel,
     QCheckBox, QHBoxLayout, QPushButton, QApplication,
-    QGraphicsOpacityEffect
+    QGraphicsOpacityEffect, QProgressDialog
 )
-from PyQt6.QtCore import Qt, QTimer, QLocale, QPropertyAnimation, QEasingCurve, QObject
-from PyQt6.QtGui import QGuiApplication
+from PyQt6.QtCore import Qt, QTimer, QPropertyAnimation, QEasingCurve, QObject, QEventLoop, QThread, QUrl, pyqtSignal
+from PyQt6.QtGui import QGuiApplication, QDesktopServices
 
-from .config import CONFIG_FILE, EULA_FILE, APP_VERSION, APPDATA_DIR, save_config
+from .config import (
+    wipe_save_data,
+    CONFIG_FILE, EULA_FILE, APP_VERSION, save_config, save_config_async,
+    get_mac_app_bundle_path, build_clean_subprocess_env, get_user_downloads_dir,
+)
+from .styles import DEFAULT_ACCENT_COLORS
+from .app_downloader import (
+    find_aria2c,
+    install_aria2c,
+    InstallCancelled,
+    InstallError,
+    RELEASES_PAGE,
+    install_command,
+    can_download,
+)
 
 logger = logging.getLogger("TriCoreBoot")
 
-_DEFAULT_COLORS = {"#c6a1fa", "#bc181a", "#4ebcff", "#7e57c2", "#c4a1ff", "#e60012", "#009ac7", "auto", ""}
 _PATH_KEYWORDS = ("path", "dir", "keys", "prodinfo", "hactool", "boot9", "otp")
-
-
-def _get_mac_app_bundle_path(path):
-    abs_path = os.path.abspath(path)
-    parts = abs_path.split(os.sep)
-    for i, part in enumerate(parts):
-        if part.endswith(".app"):
-            return os.sep.join(parts[:i + 1])
-    return abs_path
 
 
 class ResetConfirmDialog(QDialog):
@@ -41,21 +44,23 @@ class ResetConfirmDialog(QDialog):
         self.is_shift_mode = False
 
         t_func = getattr(self.parent_obj, "T", lambda k, d=None: d if d is not None else k)
-        self.setWindowTitle(t_func("msg_reset_title", "Reset"))
+        self.setWindowTitle(t_func("msg_reset_title"))
         self.setMinimumWidth(480)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 24, 24, 24)
         layout.setSpacing(18)
 
-        self.lbl_msg = QLabel(t_func("msg_reset_warn", ""))
+        self.lbl_msg = QLabel(t_func("msg_reset_warn"))
         self.lbl_msg.setWordWrap(True)
         layout.addWidget(self.lbl_msg)
 
-        self.btn_yes = QPushButton(t_func("btn_yes", "Yes"))
+        self.btn_yes = QPushButton(t_func("btn_yes"))
         self.btn_yes.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_no = QPushButton(t_func("btn_no", "No"))
+        self.btn_yes.setFixedWidth(92)
+        self.btn_no = QPushButton(t_func("btn_no"))
         self.btn_no.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_no.setFixedWidth(92)
         self.btn_no.setDefault(True)
 
         self.normal_yes_style = """
@@ -63,7 +68,7 @@ class ResetConfirmDialog(QDialog):
                 background-color: #0d6efd;
                 color: #ffffff;
                 border: 1px solid #0b5ed7;
-                border-radius: 6px;
+                border-radius: 8px;
                 padding: 8px 22px;
                 font-weight: 600;
             }
@@ -78,9 +83,9 @@ class ResetConfirmDialog(QDialog):
                 background-color: #dc3545;
                 color: #ffffff;
                 border: 1px solid #ff6b6b;
-                border-radius: 6px;
+                border-radius: 8px;
                 padding: 8px 22px;
-                font-weight: bold;
+                font-weight: 600;
             }
             QPushButton:hover {
                 background-color: #bb2d3b;
@@ -94,7 +99,7 @@ class ResetConfirmDialog(QDialog):
                 background-color: transparent;
                 color: #adadad;
                 border: 1px solid #555555;
-                border-radius: 6px;
+                border-radius: 8px;
                 padding: 8px 22px;
             }
             QPushButton:hover {
@@ -125,15 +130,6 @@ class ResetConfirmDialog(QDialog):
 
         self.shift_timer.start()
 
-        if not sys.platform.startswith("linux"):
-            self.setWindowOpacity(0.0)
-            self.anim_opacity = QPropertyAnimation(self, b"windowOpacity")
-            self.anim_opacity.setDuration(200)
-            self.anim_opacity.setStartValue(0.0)
-            self.anim_opacity.setEndValue(1.0)
-            self.anim_opacity.setEasingCurve(QEasingCurve.Type.OutCubic)
-            self.anim_opacity.start()
-
         self._check_shift_state()
 
     def done(self, result):
@@ -160,81 +156,53 @@ class ResetConfirmDialog(QDialog):
 
 
 class SettingsMixin:
-    def _spawn_new_instance_and_quit(self, save_before_exit=True):
+    def _spawn_new_instance_and_quit(self, save_before_exit=True, wipe_save=False):
         self._is_restarting = True
 
-        for timer_attr in ("save_timer", "rainbow_timer", "_sigint_timer", "updater_spinner_timer", "_vol_save_timer"):
+        for timer_attr in ("save_timer", "_vol_save_timer"):
             timer = getattr(self, timer_attr, None)
             if timer and hasattr(timer, "isActive") and timer.isActive():
                 timer.stop()
 
-        audio_obj = getattr(self, "audio", getattr(self, "audio_manager", None))
-        if audio_obj:
-            try:
-                if hasattr(audio_obj, "cleanup"):
-                    audio_obj.cleanup()
-                elif hasattr(audio_obj, "stop_all"):
-                    audio_obj.stop_all()
-            except Exception:
-                pass
-
-        if getattr(self, "worker", None) and self.worker.isRunning():
-            try:
-                self.worker.stop()
-                self.worker.wait(500)
-            except Exception:
-                pass
-
         if save_before_exit:
             try:
-                if hasattr(self, "config") and isinstance(self.config, dict):
+                if hasattr(self, "commit_save_to_disk"):
+                    self.commit_save_to_disk()
+                else:
                     save_config(self.config)
             except Exception:
-                pass
+                logging.getLogger("TriCoreBoot").warning("Configuration not saved before restart", exc_info=True)
 
-        if hasattr(self, "perform_security_cleanup"):
-            self.perform_security_cleanup()
+        lock = getattr(self, "app_lock", None)
+        if lock is not None and lock.isLocked():
+            lock.unlock()
 
-        if hasattr(self, "app_lock") and self.app_lock.isLocked():
-            try:
-                self.app_lock.unlock()
-            except Exception:
-                pass
+        if wipe_save:
+            self._wipe_save_folder()
 
-        clean_env = os.environ.copy()
-        clean_env.pop("_MEIPASS2", None)
-        clean_env.pop("_MEIPASS", None)
-        clean_env.pop("APPDIR", None)
-        clean_env.pop("OWD", None)
-        clean_env.pop("ARGV0", None)
-
-        if sys.platform.startswith("linux"):
-            clean_env.pop("LD_LIBRARY_PATH", None)
-            clean_env.pop("LD_LIBRARY_PATH_ORIG", None)
-            clean_env.pop("LD_PRELOAD", None)
-            clean_env.pop("QT_PLUGIN_PATH", None)
-            clean_env.pop("QML2_IMPORT_PATH", None)
-            clean_env.pop("PYTHONPATH", None)
-            clean_env.pop("PYTHONHOME", None)
-            clean_env.pop("PYINSTALLER_RESET_ENVIRONMENT", None)
-            for env_key in ("PATH", "XDG_DATA_DIRS", "GI_TYPELIB_PATH", "GST_PLUGIN_SYSTEM_PATH", "GST_PLUGIN_PATH"):
-                if env_key in clean_env:
-                    filtered = [
-                        p for p in clean_env[env_key].split(os.pathsep)
-                        if p and not p.startswith(("/tmp/.mount_", "/tmp/_MEI", "/tmp/appimage_extracted_"))
-                    ]
-                    if filtered:
-                        clean_env[env_key] = os.pathsep.join(filtered)
-                    else:
-                        clean_env.pop(env_key, None)
-            clean_env["APPIMAGE_EXTRACT_AND_RUN"] = "1"
+        clean_env = build_clean_subprocess_env(set_appimage_extract=True)
 
         is_frozen = getattr(sys, "frozen", False)
         extra_args = [a for a in sys.argv[1:] if a != "--updater"]
 
+        has_console = "--console" in extra_args
+        if not has_console:
+            try:
+                if sys.stdout is not None and hasattr(sys.stdout, "isatty") and sys.stdout.isatty():
+                    has_console = True
+            except Exception:
+                pass
+        if not has_console and sys.platform == "win32":
+            try:
+                import ctypes
+                if ctypes.windll.kernel32.GetConsoleWindow() != 0:
+                    has_console = True
+            except Exception:
+                pass
+
         if sys.platform == "darwin":
-            if is_frozen:
-                mac_app = _get_mac_app_bundle_path(sys.executable)
+            if is_frozen and not has_console:
+                mac_app = get_mac_app_bundle_path(sys.executable)
                 if mac_app.endswith(".app") and os.path.exists(mac_app):
                     args = ["open", "-n", mac_app]
                     work_dir = os.path.dirname(mac_app)
@@ -242,6 +210,10 @@ class SettingsMixin:
                     exe_target = os.path.abspath(sys.executable)
                     work_dir = os.path.dirname(exe_target)
                     args = [exe_target] + extra_args
+            elif is_frozen:
+                exe_target = os.path.abspath(sys.executable)
+                work_dir = os.path.dirname(exe_target)
+                args = [exe_target] + extra_args
             else:
                 script_path = os.path.abspath(sys.argv[0])
                 work_dir = os.path.dirname(script_path) or os.getcwd()
@@ -253,7 +225,7 @@ class SettingsMixin:
                 args = [exe_target] + extra_args
             else:
                 py_exec = sys.executable
-                if py_exec.lower().endswith("python.exe"):
+                if not has_console and py_exec.lower().endswith("python.exe"):
                     pyw = os.path.join(os.path.dirname(py_exec), "pythonw.exe")
                     if os.path.exists(pyw):
                         py_exec = pyw
@@ -281,95 +253,203 @@ class SettingsMixin:
                 work_dir = os.path.dirname(script_path) or os.getcwd()
                 args = [sys.executable, script_path] + extra_args
 
+        if has_console:
+            try:
+                if sys.stdout:
+                    sys.stdout.flush()
+                if sys.stderr:
+                    sys.stderr.flush()
+            except Exception:
+                pass
+
+        if has_console and sys.platform != "win32" and args[0] != "open":
+            for timer_attr in ("rainbow_timer", "_sigint_timer", "updater_spinner_timer"):
+                timer = getattr(self, timer_attr, None)
+                if timer and hasattr(timer, "isActive") and timer.isActive():
+                    timer.stop()
+            audio_obj = getattr(self, "audio", None)
+            if audio_obj:
+                try:
+                    audio_obj.cleanup()
+                except Exception:
+                    pass
+            if hasattr(self, "perform_security_cleanup"):
+                try:
+                    self.perform_security_cleanup()
+                except Exception:
+                    pass
+            self.hide()
+            QApplication.processEvents()
+            try:
+                os.chdir(work_dir)
+                os.execve(args[0], args, clean_env)
+            except Exception:
+                pass
+
         kwargs = {
             "cwd": work_dir,
             "env": clean_env,
-            "stdin": subprocess.DEVNULL,
-            "stdout": subprocess.DEVNULL,
-            "stderr": subprocess.DEVNULL,
-            "close_fds": True,
         }
-        if sys.platform == "win32":
-            kwargs["creationflags"] = 0x00000008 | 0x00000200
+        if has_console:
+            kwargs["close_fds"] = False if sys.platform == "win32" else True
         else:
-            kwargs["start_new_session"] = True
+            kwargs["stdin"] = subprocess.DEVNULL
+            kwargs["stdout"] = subprocess.DEVNULL
+            kwargs["stderr"] = subprocess.DEVNULL
+            kwargs["close_fds"] = True
+            if sys.platform == "win32":
+                kwargs["creationflags"] = 0x00000008 | 0x00000200
+            else:
+                kwargs["start_new_session"] = True
 
-        if sys.platform.startswith("linux"):
-            launched_ok = False
+        attempts = [clean_env]
+        if sys.platform.startswith("linux") and is_frozen:
+            fallback_env = clean_env.copy()
+            fallback_env.pop("APPIMAGE_EXTRACT_AND_RUN", None)
+            attempts.append(fallback_env)
+
+        failures = []
+        for env in attempts:
             try:
-                proc = subprocess.Popen(args, **kwargs)
-                for _ in range(15):
-                    QApplication.processEvents()
+                proc = subprocess.Popen(args, **dict(kwargs, env=env))
+                for _ in range(12):
+                    QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
                     time.sleep(0.1)
                     if proc.poll() is not None:
                         break
-                if proc.poll() is None and os.path.exists(f"/proc/{proc.pid}"):
-                    launched_ok = True
+                if proc.poll() is None or (args[0] == "open" and proc.returncode == 0):
+                    failures = None
+                    break
+                failures.append(self.T("restart_exit_code").format(proc.returncode))
+            except Exception as exc:
+                failures.append(repr(exc))
+
+        if failures is not None:
+            self._is_restarting = False
+            if lock is not None:
+                lock.tryLock(100)
+            logging.getLogger("TriCoreBoot").error("Restart failed: %s", " | ".join(failures))
+            box = QMessageBox(self)
+            if hasattr(self, "get_app_icon"):
+                box.setWindowIcon(self.get_app_icon())
+            box.setIcon(QMessageBox.Icon.Critical)
+            box.setWindowTitle(self.T("msg_error_title"))
+            box.setText(self.T("err_restart_failed"))
+            box.setDetailedText(
+                self.T("restart_fail_details").format(command=" ".join(args), folder=work_dir, reason="\n".join(failures))
+            )
+            box.addButton(self.T("btn_ok"), QMessageBox.ButtonRole.AcceptRole)
+            box.exec()
+            return False
+
+        for timer_attr in ("rainbow_timer", "_sigint_timer", "updater_spinner_timer"):
+            timer = getattr(self, timer_attr, None)
+            if timer and hasattr(timer, "isActive") and timer.isActive():
+                timer.stop()
+
+        audio_obj = getattr(self, "audio", None)
+        if audio_obj:
+            try:
+                audio_obj.cleanup()
             except Exception:
-                launched_ok = False
+                logging.getLogger("TriCoreBoot").warning("Audio cleanup failed", exc_info=True)
 
-            if not launched_ok and is_frozen:
-                try:
-                    fallback_env = clean_env.copy()
-                    fallback_env.pop("APPIMAGE_EXTRACT_AND_RUN", None)
-                    fallback_kwargs = dict(kwargs)
-                    fallback_kwargs["env"] = fallback_env
-                    proc = subprocess.Popen(args, **fallback_kwargs)
-                    for _ in range(15):
-                        QApplication.processEvents()
-                        time.sleep(0.1)
-                        if proc.poll() is not None:
-                            break
-                    if proc.poll() is None and os.path.exists(f"/proc/{proc.pid}"):
-                        launched_ok = True
-                except Exception:
-                    launched_ok = False
+        worker = getattr(self, "worker", None)
+        if worker and worker.isRunning():
+            worker.stop()
+            worker.wait(2000)
 
-            if not launched_ok:
-                self._is_restarting = False
-                return
+        if hasattr(self, "perform_security_cleanup"):
+            self.perform_security_cleanup()
 
-            self.hide()
-            QApplication.processEvents()
-            time.sleep(0.15)
-            self.close()
-            app = QApplication.instance()
-            if app:
-                app.quit()
-            return
-
-        try:
-            subprocess.Popen(args, **kwargs)
-        except Exception:
-            return
-
+        self.hide()
+        QApplication.processEvents()
         self.close()
         app = QApplication.instance()
         if app:
             app.quit()
+        return True
 
-    def restart_app(self):
-        self._spawn_new_instance_and_quit(save_before_exit=True)
+    def _wipe_save_folder(self):
+        worker = getattr(self, "worker", None)
+        if worker and worker.isRunning():
+            worker.stop()
+            worker.wait(2000)
+        if hasattr(self, "perform_security_cleanup"):
+            self.perform_security_cleanup()
+        for file_to_remove in (CONFIG_FILE, EULA_FILE):
+            try:
+                Path(file_to_remove).unlink(missing_ok=True)
+            except OSError:
+                logging.getLogger("TriCoreBoot").warning("Save file not removed", exc_info=True)
+        remaining = wipe_save_data()
+        if remaining:
+            logging.getLogger("TriCoreBoot").warning("Save folder not fully removed: %s", ", ".join(remaining))
 
-    def show_aria_info_popup(self, checked):
-        if checked and not getattr(self, "_is_loading_ui", True):
+    def _set_aria_checkbox(self, checked):
+        chk = getattr(self, "chk_use_aria2c", None)
+        if chk is None:
+            return
+        chk.blockSignals(True)
+        chk.setChecked(bool(checked))
+        chk.blockSignals(False)
+
+    def on_aria_toggle(self, checked):
+        if getattr(self, "_is_loading_ui", True) or getattr(self, "_aria_prompt_active", False):
+            return
+        if not checked:
+            self.config["use_aria2c"] = False
+            self.trigger_auto_save()
+            return
+        if find_aria2c(self.config.get("aria2c_path", "")):
+            self.config["use_aria2c"] = True
+            self.trigger_auto_save()
             msg_box = QMessageBox(self)
             msg_box.setWindowTitle(self.T("msg_aria_info_title"))
             msg_box.setText(self.T("msg_aria_info_desc"))
             msg_box.setIcon(QMessageBox.Icon.Information)
             msg_box.addButton(self.T("btn_ok"), QMessageBox.ButtonRole.AcceptRole)
             msg_box.exec()
-
-    def on_aria_toggle(self, checked):
+            return
+        self._aria_prompt_active = True
+        installed = False
+        try:
+            installed = bool(offer_aria2c(self))
+        except Exception:
+            installed = False
+        finally:
+            self._aria_prompt_active = False
+        enabled = installed and bool(find_aria2c(self.config.get("aria2c_path", "")))
+        if not enabled:
+            self._set_aria_checkbox(False)
+        self.config["use_aria2c"] = enabled
         self.trigger_auto_save()
+        if hasattr(self, "_update_settings_ui"):
+            self._update_settings_ui()
+        if hasattr(self, "update_dl_mode_label"):
+            self.update_dl_mode_label()
+
+    def _hold_adv_drawer_visible(self):
+        drawer = getattr(self, "adv_drawer", None)
+        if drawer is None or not drawer.isVisible():
+            return
+        drawer.setProperty("tcdKeepVisible", True)
+        for attr in ("cont_resize", "cont_adv_logs", "cont_exfat", "cont_hide_warn", "cont_aria2c", "cont_cafe_show_pre", "cont_ctr_other_regions"):
+            item = getattr(self, attr, None)
+            if item is not None and item.isVisible():
+                item.setProperty("tcdKeepVisible", True)
 
     def on_adv_mode_toggle(self, checked):
         if not checked:
+            self._hold_adv_drawer_visible()
             self._is_loading_ui = True
             for attr in (
                 "chk_adv_logs", "chk_use_aria2c", "chk_resize",
                 "chk_exfat", "chk_hide_warn", "chk_cafe_extract",
-                "chk_cemu_layout", "chk_build_nsp"
+                "chk_cemu_layout", "chk_dolphin_layout", "chk_wad_layout",
+                "chk_cafe_dangerous", "chk_unlimited_console",
+                "chk_build_nsp", "chk_nx_extract", "chk_ctr_decrypt",
+                "chk_ctr_extract", "chk_cafe_show_pre", "chk_ctr_other_regions"
             ):
                 if hasattr(self, attr):
                     getattr(self, attr).setChecked(False)
@@ -383,6 +463,12 @@ class SettingsMixin:
     def _animate_input_highlight(self, widget):
         if not widget:
             return
+        try:
+            from .app_utils_dialogs import _motion_state
+            if _motion_state.get("low") or _motion_state.get("instant"):
+                return
+        except Exception:
+            pass
         effect = QGraphicsOpacityEffect(widget)
         widget.setGraphicsEffect(effect)
 
@@ -403,7 +489,7 @@ class SettingsMixin:
         if not hasattr(self, "input_output") or self.input_output is None:
             return
 
-        base_dir = Path.home() / "Downloads"
+        base_dir = get_user_downloads_dir()
         mode = getattr(self, "current_console", self.config.get("console_mode", "NX")).upper()
         if not mode or mode == "WELCOME":
             mode = "NX"
@@ -459,7 +545,7 @@ class SettingsMixin:
             msg_box.setText(f"<div style='width: 420px;'>{texte_formate}</div>")
 
             btn_yes = msg_box.addButton(self.T("btn_yes"), QMessageBox.ButtonRole.YesRole)
-            btn_no = msg_box.addButton(self.T("btn_no"), QMessageBox.ButtonRole.NoRole)
+            msg_box.addButton(self.T("btn_no"), QMessageBox.ButtonRole.NoRole)
             msg_box.setDefaultButton(btn_yes)
             msg_box.exec()
 
@@ -468,8 +554,13 @@ class SettingsMixin:
                     out_path.mkdir(parents=True, exist_ok=True)
                     return True
                 except Exception as e:
-                    err_msg = self.T("msg_folder_err", "Unable to create destination folder:")
-                    QMessageBox.critical(self, self.T("msg_error_title"), f"{err_msg}\n{e}")
+                    err_msg = self.T("msg_folder_err")
+                    err_box = QMessageBox(self)
+                    err_box.setIcon(QMessageBox.Icon.Critical)
+                    err_box.setWindowTitle(self.T("msg_error_title"))
+                    err_box.setText(f"{err_msg}\n{e}")
+                    err_box.addButton(self.T("btn_ok"), QMessageBox.ButtonRole.AcceptRole)
+                    err_box.exec()
                     return False
             else:
                 return False
@@ -499,7 +590,7 @@ class SettingsMixin:
             layout.addWidget(lbl_msg)
 
             cb_redact = QCheckBox(self.T("chk_redact_logs"))
-            cb_redact.setChecked(self.config.get("redact_privacy_info", False))
+            cb_redact.setChecked(True)
             layout.addWidget(cb_redact)
 
             btn_yes, btn_no = QPushButton(self.T("btn_yes")), QPushButton(self.T("btn_no"))
@@ -514,14 +605,17 @@ class SettingsMixin:
             layout.addLayout(btn_layout)
 
             if dialog.exec() == QDialog.DialogCode.Accepted:
+                self.config["hide_privacy_warning"] = True
                 self.config["redact_privacy_info"] = cb_redact.isChecked()
             else:
                 self._is_loading_ui = True
                 if hasattr(self, "chk_hide_warn"):
                     self.chk_hide_warn.setChecked(False)
+                self.config["hide_privacy_warning"] = False
                 self.config["redact_privacy_info"] = False
                 self._is_loading_ui = False
         elif not checked and not getattr(self, "_is_loading_ui", True):
+            self.config["hide_privacy_warning"] = False
             self.config["redact_privacy_info"] = False
         self.trigger_auto_save()
 
@@ -575,84 +669,6 @@ class SettingsMixin:
         if folder_path:
             line_edit.setText(os.path.normpath(folder_path))
 
-    def auto_detect_aria(self):
-        script_dir = os.path.dirname(os.path.abspath(sys.argv[0]))
-        aria_name = "aria2c.exe" if sys.platform == "win32" else "aria2c"
-        ssl_name = "openssl.exe" if sys.platform == "win32" else "openssl"
-
-        aria_path = which(aria_name)
-        if not aria_path:
-            aria_candidates = [
-                os.path.join(script_dir, aria_name),
-                os.path.join(str(APPDATA_DIR), aria_name),
-            ]
-            if sys.platform == "darwin":
-                aria_candidates.extend(["/opt/homebrew/bin/aria2c", "/usr/local/bin/aria2c"])
-            elif sys.platform == "win32":
-                local_app = os.environ.get("LOCALAPPDATA", "")
-                user_prof = os.environ.get("USERPROFILE", "")
-                aria_candidates.extend([
-                    r"C:\Program Files\aria2\aria2c.exe",
-                    os.path.join(local_app, "Microsoft", "WinGet", "Links", "aria2c.exe"),
-                    os.path.join(user_prof, "scoop", "shims", "aria2c.exe"),
-                    r"C:\ProgramData\chocolatey\bin\aria2c.exe",
-                ])
-            else:
-                aria_candidates.extend(["/usr/bin/aria2c", "/usr/local/bin/aria2c"])
-
-            for c in aria_candidates:
-                if c and os.path.isfile(c):
-                    aria_path = c
-                    break
-
-        ssl_path = which(ssl_name)
-        if not ssl_path:
-            ssl_candidates = [
-                os.path.join(script_dir, ssl_name),
-                os.path.join(str(APPDATA_DIR), ssl_name),
-            ]
-            if sys.platform == "win32":
-                ssl_candidates.extend([
-                    r"C:\Program Files\OpenSSL-Win64\bin\openssl.exe",
-                    r"C:\Program Files (x86)\OpenSSL-Win32\bin\openssl.exe",
-                    r"C:\Program Files\Git\usr\bin\openssl.exe",
-                ])
-            elif sys.platform == "darwin":
-                ssl_candidates.extend(["/opt/homebrew/bin/openssl", "/usr/local/bin/openssl", "/usr/bin/openssl"])
-            else:
-                ssl_candidates.extend(["/usr/bin/openssl", "/usr/local/bin/openssl"])
-
-            for c in ssl_candidates:
-                if c and os.path.isfile(c):
-                    ssl_path = c
-                    break
-
-        if aria_path:
-            abs_aria = os.path.abspath(aria_path)
-            self.config["aria2c_path"] = abs_aria
-            if hasattr(self, "input_aria2c"):
-                self.input_aria2c.setText(abs_aria)
-        if ssl_path:
-            abs_ssl = os.path.abspath(ssl_path)
-            self.config["openssl_path"] = abs_ssl
-            if hasattr(self, "input_openssl"):
-                self.input_openssl.setText(abs_ssl)
-
-        self.trigger_auto_save()
-
-        if not aria_path or not ssl_path:
-            msg_box = QMessageBox(self)
-            msg_box.setWindowTitle(self.T("btn_auto_detect"))
-            msg_box.setIcon(QMessageBox.Icon.Warning)
-            msg_box.setTextFormat(Qt.TextFormat.RichText)
-            if not aria_path and not ssl_path:
-                msg_box.setText(self.T("msg_both_missing"))
-            elif not aria_path:
-                msg_box.setText(self.T("msg_aria_only_missing"))
-            elif not ssl_path:
-                msg_box.setText(self.T("msg_ssl_only_missing"))
-            msg_box.exec()
-
     def reset_config(self):
         dialog = ResetConfirmDialog(self)
 
@@ -661,10 +677,6 @@ class SettingsMixin:
 
             if is_shift:
                 self._is_loading_ui = True
-                if hasattr(self, "chk_auto_save"):
-                    self.chk_auto_save.blockSignals(True)
-                    self.chk_auto_save.setChecked(False)
-
                 try:
                     from . import config
                     config._HARD_RESET_LOCK = True
@@ -681,16 +693,7 @@ class SettingsMixin:
                         "accent_color": ""
                     })
 
-                for file_to_remove in [CONFIG_FILE, EULA_FILE]:
-                    try:
-                        if isinstance(file_to_remove, Path) and file_to_remove.exists():
-                            file_to_remove.unlink()
-                        elif isinstance(file_to_remove, str) and os.path.exists(file_to_remove):
-                            os.remove(file_to_remove)
-                    except Exception:
-                        pass
-
-                self._spawn_new_instance_and_quit(save_before_exit=False)
+                self._spawn_new_instance_and_quit(save_before_exit=False, wipe_save=True)
             else:
                 self._is_loading_ui = True
 
@@ -704,7 +707,7 @@ class SettingsMixin:
 
                 inputs = [
                     "input_hactool", "input_keys", "input_prodinfo",
-                    "input_aria2c", "input_openssl", "input_output",
+                    "input_output",
                     "input_otp", "input_boot9"
                 ]
                 for inp_attr in inputs:
@@ -718,10 +721,14 @@ class SettingsMixin:
 
                 self.update_config_from_ui()
                 self.commit_save_to_disk()
-                if hasattr(self, "apply_console_theme_colors"):
-                    self.apply_console_theme_colors()
-                if hasattr(self, "apply_visual_settings"):
-                    self.apply_visual_settings()
+                def apply_defaults():
+                    if hasattr(self, "apply_console_theme_colors"):
+                        self.apply_console_theme_colors()
+                    if hasattr(self, "apply_visual_settings"):
+                        self.apply_visual_settings()
+
+                from .app_utils_dialogs import crossfade
+                crossfade(self.centralWidget(), apply_defaults, 420)
 
     def trigger_auto_save(self, *args):
         if getattr(self, "_is_loading_ui", True):
@@ -738,14 +745,8 @@ class SettingsMixin:
 
     def _get_fallback_language(self):
         try:
-            from .Languages.locales import STRINGS
-            if not STRINGS:
-                return "EN"
-
-            sys_lang = QLocale.system().name()[:2].upper()
-            if sys_lang in STRINGS:
-                return sys_lang
-            return next(iter(STRINGS.keys()))
+            from .Languages.locales import detect_system_language
+            return detect_system_language()
         except Exception:
             return "EN"
 
@@ -780,7 +781,10 @@ class SettingsMixin:
             for attr in (
                 "chk_adv_logs", "chk_use_aria2c", "chk_resize",
                 "chk_exfat", "chk_hide_warn", "chk_cafe_extract",
-                "chk_cemu_layout", "chk_build_nsp"
+                "chk_cemu_layout", "chk_dolphin_layout", "chk_wad_layout",
+                "chk_cafe_dangerous", "chk_unlimited_console",
+                "chk_build_nsp", "chk_nx_extract", "chk_ctr_decrypt",
+                "chk_ctr_extract", "chk_cafe_show_pre", "chk_ctr_other_regions"
             ):
                 if hasattr(self, attr):
                     getattr(self, attr).setChecked(False)
@@ -793,31 +797,52 @@ class SettingsMixin:
             self.config["hide_privacy_warning"] = False
             self.config["cafe_extract"] = False
             self.config["cafe_cemu_layout"] = False
+            self.config["cafe_dolphin_layout"] = False
+            self.config["cafe_wad_layout"] = False
+            self.config["cafe_dangerous"] = False
+            self.config["unlimited_console"] = False
             self.config["build_nsp"] = False
+            self.config["nx_extract"] = False
+            self.config["decrypt_cia"] = False
+            self.config["extract_ctr"] = False
+            self.config["cafe_show_pre"] = False
+            self.config["ctr_show_other_regions"] = False
         else:
             self.config["advanced_logs"] = self.chk_adv_logs.isChecked() if hasattr(self, "chk_adv_logs") else self.config.get("advanced_logs", False)
-            self.config["use_aria2c"] = self.chk_use_aria2c.isChecked() if hasattr(self, "chk_use_aria2c") else self.config.get("use_aria2c", False)
+            if hasattr(self, "chk_use_aria2c") and not getattr(self, "_aria_prompt_active", False):
+                self.config["use_aria2c"] = self.chk_use_aria2c.isChecked()
             self.config["allow_resize"] = self.chk_resize.isChecked() if hasattr(self, "chk_resize") else self.config.get("allow_resize", False)
             self.config["exclude_exfat"] = self.chk_exfat.isChecked() if hasattr(self, "chk_exfat") else self.config.get("exclude_exfat", False)
             self.config["hide_privacy_warning"] = self.chk_hide_warn.isChecked() if hasattr(self, "chk_hide_warn") else self.config.get("hide_privacy_warning", False)
+            self.config["cafe_show_pre"] = self.chk_cafe_show_pre.isChecked() if hasattr(self, "chk_cafe_show_pre") else self.config.get("cafe_show_pre", False)
+            self.config["ctr_show_other_regions"] = self.chk_ctr_other_regions.isChecked() if hasattr(self, "chk_ctr_other_regions") else self.config.get("ctr_show_other_regions", False)
             if hasattr(self, "chk_cafe_extract"):
                 self.config["cafe_extract"] = self.chk_cafe_extract.isChecked()
             if hasattr(self, "chk_cemu_layout"):
                 self.config["cafe_cemu_layout"] = self.chk_cemu_layout.isChecked()
+            if hasattr(self, "chk_dolphin_layout"):
+                self.config["cafe_dolphin_layout"] = self.chk_dolphin_layout.isChecked()
+            if hasattr(self, "chk_wad_layout"):
+                self.config["cafe_wad_layout"] = self.chk_wad_layout.isChecked()
+            if hasattr(self, "chk_cafe_dangerous"):
+                self.config["cafe_dangerous"] = self.chk_cafe_dangerous.isChecked()
+            if hasattr(self, "chk_unlimited_console"):
+                self.config["unlimited_console"] = self.chk_unlimited_console.isChecked()
             if hasattr(self, "chk_build_nsp"):
                 self.config["build_nsp"] = self.chk_build_nsp.isChecked()
-
-        if hasattr(self, "input_aria2c"):
-            self.config["aria2c_path"] = self.input_aria2c.text().strip()
-        if hasattr(self, "input_openssl"):
-            self.config["openssl_path"] = self.input_openssl.text().strip()
+            if hasattr(self, "chk_nx_extract"):
+                self.config["nx_extract"] = self.chk_nx_extract.isChecked()
+            if hasattr(self, "chk_ctr_decrypt"):
+                self.config["decrypt_cia"] = self.chk_ctr_decrypt.isChecked()
+            if hasattr(self, "chk_ctr_extract"):
+                self.config["extract_ctr"] = self.chk_ctr_extract.isChecked()
 
         if hasattr(self, "combo_lang"):
             selected_lang = self.combo_lang.currentData()
             self.config["lang"] = selected_lang if selected_lang else self._get_fallback_language()
 
         raw_accent = str(getattr(self, "pending_color", self.config.get("accent_color", ""))).strip()
-        self.config["accent_color"] = "" if raw_accent.lower() in _DEFAULT_COLORS else raw_accent
+        self.config["accent_color"] = "" if raw_accent.lower() in DEFAULT_ACCENT_COLORS else raw_accent
 
         if hasattr(self, "chk_rainbow"):
             self.config["rainbow_mode"] = self.chk_rainbow.isChecked()
@@ -851,4 +876,135 @@ class SettingsMixin:
     def commit_save_to_disk(self):
         if not hasattr(self, "config") or not isinstance(self.config, dict):
             return
-        save_config(self.config)
+        save_config_async(self.config)
+
+
+
+class Aria2InstallThread(QThread):
+    progress = pyqtSignal(int)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.path = ""
+        self.version = ""
+        self.error = None
+        self.cancelled = False
+
+    def cancel(self):
+        self.cancelled = True
+
+    def run(self):
+        try:
+            self.path, self.version = install_aria2c(
+                lambda done, total: self.progress.emit(min(99, done * 100 // max(total, 1))),
+                lambda: self.cancelled,
+            )
+        except InstallCancelled:
+            self.cancelled = True
+        except InstallError as error:
+            self.error = error
+        except Exception as error:
+            self.error = InstallError("err_aria_download", str(error))
+
+
+def _open_releases_page():
+    QDesktopServices.openUrl(QUrl(RELEASES_PAGE))
+
+
+def _message(window, icon, text, buttons):
+    box = QMessageBox(window)
+    box.setWindowTitle(window.T("msg_aria_info_title"))
+    box.setIcon(icon)
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    box.setText(text)
+    box.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+    created = {key: box.addButton(window.T(key), role) for key, role in buttons}
+    box.exec()
+    clicked = box.clickedButton()
+    return next((key for key, button in created.items() if button is clicked), "")
+
+
+def _offer_manual_install(window):
+    command = install_command()
+    choice = _message(
+        window,
+        QMessageBox.Icon.Information,
+        window.T("msg_aria_manual").format(command),
+        (
+            ("btn_copy", QMessageBox.ButtonRole.ActionRole),
+            ("btn_open_github", QMessageBox.ButtonRole.ActionRole),
+            ("btn_close", QMessageBox.ButtonRole.RejectRole),
+        ),
+    )
+    if choice == "btn_copy":
+        QApplication.clipboard().setText(command)
+    elif choice == "btn_open_github":
+        _open_releases_page()
+    return False
+
+
+def _run_install(window):
+    dialog = QProgressDialog(window.T("msg_aria_downloading"), window.T("btn_cancel"), 0, 100, window)
+    dialog.setWindowTitle(window.T("msg_aria_info_title"))
+    dialog.setWindowModality(Qt.WindowModality.WindowModal)
+    dialog.setMinimumDuration(0)
+    dialog.setAutoClose(False)
+    dialog.setAutoReset(False)
+
+    thread = Aria2InstallThread()
+    loop = QEventLoop()
+    thread.progress.connect(dialog.setValue)
+    thread.finished.connect(loop.quit)
+    dialog.canceled.connect(thread.cancel)
+    dialog.setValue(0)
+    dialog.show()
+    thread.start()
+    loop.exec()
+    thread.wait()
+    dialog.canceled.disconnect(thread.cancel)
+    dialog.close()
+    dialog.deleteLater()
+    return thread
+
+
+def offer_aria2c(window):
+    if not can_download():
+        return _offer_manual_install(window)
+    choice = _message(
+        window,
+        QMessageBox.Icon.Question,
+        window.T("msg_aria_offer"),
+        (
+            ("btn_download", QMessageBox.ButtonRole.AcceptRole),
+            ("btn_cancel", QMessageBox.ButtonRole.RejectRole),
+        ),
+    )
+    if choice != "btn_download":
+        return False
+    thread = _run_install(window)
+    if thread.path:
+        window.config["aria2c_path"] = thread.path
+        save_config(window.config)
+        _message(
+            window,
+            QMessageBox.Icon.Information,
+            window.T("msg_aria_installed").format(thread.version),
+            (("btn_ok", QMessageBox.ButtonRole.AcceptRole),),
+        )
+        return True
+    if thread.error is not None:
+        text = window.T(thread.error.key)
+        if "{0}" in text:
+            text = text.format(thread.error.detail)
+        choice = _message(
+            window,
+            QMessageBox.Icon.Warning,
+            text,
+            (
+                ("btn_open_github", QMessageBox.ButtonRole.ActionRole),
+                ("btn_close", QMessageBox.ButtonRole.RejectRole),
+            ),
+        )
+        if choice == "btn_open_github":
+            _open_releases_page()
+    return False

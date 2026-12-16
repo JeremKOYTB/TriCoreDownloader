@@ -5,14 +5,32 @@ import re
 import stat
 import subprocess
 import sys
+import threading
 import time
+from urllib.parse import urlsplit
+
+import requests
 
 from .switch_core import _write_bytes_fast
+from ..app_utils_dialogs import wait_before_retry
 
 SUBPROCESS_FLAGS = {"creationflags": 0x08000000} if sys.platform == "win32" or os.name == "nt" else {}
 RE_ARIA_PCT = re.compile(r"\((\d+)%\)")
 IN_MEMORY_MAX_SIZE = 4 * 1024 * 1024
-STREAM_CHUNK_SIZE = 4 * 1024 * 1024
+STREAM_CHUNK_SIZE = 1024 * 1024
+RANGE_MIN_SIZE = 8 * 1024 * 1024
+_CPU_COUNT = os.cpu_count() or 4
+RANGE_PARTS = 2 if _CPU_COUNT <= 2 else (4 if _CPU_COUNT <= 4 else 6)
+ARIA_SPLIT = 4 if _CPU_COUNT <= 2 else 8
+ARIA_DISK_CACHE = "8M" if _CPU_COUNT <= 2 else "16M"
+_RANGE_SLOTS = threading.BoundedSemaphore(8 if _CPU_COUNT <= 2 else (16 if _CPU_COUNT <= 4 else 24))
+MAX_ATTEMPTS = 7
+NETWORK_ERRORS = (
+    requests.exceptions.ConnectionError,
+    requests.exceptions.Timeout,
+    requests.exceptions.ChunkedEncodingError,
+    requests.exceptions.RetryError,
+)
 
 
 class WorkerOperations:
@@ -25,6 +43,21 @@ class WorkerOperations:
         if hasattr(self, "_active_procs") and hasattr(self, "_dl_lock"):
             with self._dl_lock:
                 self._active_procs.discard(proc)
+
+    def _aria_identity_args(self):
+        if sys.platform == "win32":
+            return [f"--certificate={self.req_cert_p12}"]
+        return [f"--certificate={self.req_cert_crt}", f"--private-key={self.req_cert_key}"]
+
+    def _aria_tls_args(self):
+        if (
+            sys.platform.startswith("linux")
+            and not getattr(self, "_tls_disabled", False)
+            and getattr(self, "req_ca_pem", None)
+            and os.path.isfile(self.req_ca_pem)
+        ):
+            return ["--check-certificate=true", f"--ca-certificate={self.req_ca_pem}"]
+        return ["--check-certificate=false"]
 
     def _mark_verified(self, path):
         if hasattr(self, "verified_files") and hasattr(self, "_dl_lock"):
@@ -66,7 +99,7 @@ class WorkerOperations:
         self.log_adv(self.T("log_http_req").format(method, url))
 
         t0 = time.monotonic()
-        resp = self.http_session.request(method, url, headers=headers, timeout=(6, 15))
+        resp = self._send_with_retry(method, url, headers)
         t1 = time.monotonic()
 
         c_len = resp.headers.get("Content-Length", "0")
@@ -81,6 +114,87 @@ class WorkerOperations:
 
         resp.raise_for_status()
         return resp
+
+    def _send_with_retry(self, method, url, headers):
+        attempt = 0
+        while True:
+            try:
+                return self.http_session.request(method, url, headers=headers, timeout=(6, 15))
+            except NETWORK_ERRORS as e:
+                if not self.is_running:
+                    raise RuntimeError("STOPPED")
+                if "CERTIFICATE_VERIFY_FAILED" in str(e):
+                    if not self.allow_unverified(urlsplit(url).hostname):
+                        raise
+                    continue
+                if attempt >= MAX_ATTEMPTS - 1:
+                    raise
+                self.log_adv(
+                    self.T("log_dl_err_retry").format(attempt + 1, MAX_ATTEMPTS, urlsplit(url).path, e)
+                )
+                wait_before_retry(attempt, lambda: not self.is_running)
+                attempt += 1
+                if not self.is_running:
+                    raise RuntimeError("STOPPED")
+
+    def _download_in_ranges(self, url, out, fhash, size):
+        name = os.path.basename(out)
+        parts = max(2, min(RANGE_PARTS, size // (2 * 1024 * 1024)))
+        step = -(-size // parts)
+        spans = [(start, min(size, start + step) - 1) for start in range(0, size, step)]
+
+        def fetch(span):
+            if not self.is_running:
+                raise RuntimeError("STOPPED")
+            start, end = span
+            headers = {
+                "User-Agent": self.user_agent,
+                "Accept-Encoding": "identity",
+                "Range": f"bytes={start}-{end}",
+            }
+            written = 0
+            with _RANGE_SLOTS:
+                if not self.is_running:
+                    raise RuntimeError("STOPPED")
+                with self.http_session.get(url, headers=headers, stream=True, timeout=(8, 25)) as resp:
+                    if resp.status_code != 206:
+                        raise ValueError(f"HTTP {resp.status_code}")
+                    with open(out, "r+b", buffering=STREAM_CHUNK_SIZE) as f:
+                        f.seek(start)
+                        for chunk in resp.iter_content(STREAM_CHUNK_SIZE):
+                            if not self.is_running:
+                                raise RuntimeError("STOPPED")
+                            if chunk:
+                                f.write(chunk)
+                                written += len(chunk)
+            if written != end - start + 1:
+                raise ValueError("SIZE_MISMATCH")
+
+        try:
+            with open(out, "wb") as f:
+                f.truncate(size)
+            ex = concurrent.futures.ThreadPoolExecutor(max_workers=len(spans))
+            try:
+                futs = [ex.submit(fetch, sp) for sp in spans]
+                for fut in concurrent.futures.as_completed(futs):
+                    if not self.is_running:
+                        for f_item in futs:
+                            f_item.cancel()
+                        raise RuntimeError("STOPPED")
+                    fut.result()
+            finally:
+                ex.shutdown(wait=True, cancel_futures=True)
+            if fhash is not None and self._verify_single_file(out, fhash)[1] != fhash.lower():
+                raise ValueError("HASH_MISMATCH")
+        except Exception as e:
+            self._safe_unlink(out)
+            if str(e) == "STOPPED" or not self.is_running:
+                raise RuntimeError("STOPPED")
+            self.log_adv(self.T("log_dl_err_retry").format(1, MAX_ATTEMPTS, name, e))
+            return False
+
+        self.log_adv(self.T("log_dl_stream_done").format(name, size))
+        return True
 
     def dlfile(self, url, out, fhash=None, force_requests=False, expected_size=None):
         if not self.is_running:
@@ -97,12 +211,20 @@ class WorkerOperations:
                 "--no-conf",
                 "--console-log-level=error",
                 "--file-allocation=none",
+                f"--disk-cache={ARIA_DISK_CACHE}",
+                "--reuse-uri=true",
                 "--summary-interval=0",
                 "--download-result=hide",
-                f"--certificate={self.req_cert_crt}",
-                f"--private-key={self.req_cert_key}",
+                *self._aria_identity_args(),
                 f"--header=User-Agent: {self.user_agent}",
-                "--check-certificate=false",
+                *self._aria_tls_args(),
+                "-s",
+                str(ARIA_SPLIT),
+                "-x",
+                str(ARIA_SPLIT),
+                "-k",
+                "1M",
+                f"--max-connection-per-server={ARIA_SPLIT}",
                 "--min-split-size=1M",
                 "--dir",
                 out_dir,
@@ -147,7 +269,11 @@ class WorkerOperations:
             finally:
                 self._unregister_proc(proc)
 
-        max_retries = 4
+        if expected_size and expected_size >= RANGE_MIN_SIZE:
+            if self._download_in_ranges(url, out, fhash, expected_size):
+                return
+
+        max_retries = MAX_ATTEMPTS
         use_in_memory = expected_size is not None and 0 < expected_size <= IN_MEMORY_MAX_SIZE
 
         for attempt in range(max_retries):
@@ -172,9 +298,7 @@ class WorkerOperations:
                     _write_bytes_fast(out, data)
                     if fhash is not None:
                         self._mark_verified(out)
-                    self.log_adv(
-                        self.T("log_dl_stream_done").format(fname_only, bytes_written, 1)
-                    )
+                    self.log_adv(self.T("log_dl_stream_done").format(fname_only, bytes_written))
                     return
 
                 with self.http_session.get(
@@ -212,11 +336,7 @@ class WorkerOperations:
                             raise ValueError("HASH_MISMATCH")
                         self._mark_verified(out)
 
-                self.log_adv(
-                    self.T("log_dl_stream_done").format(
-                        fname_only, bytes_written, chunk_count
-                    )
-                )
+                self.log_adv(self.T("log_dl_stream_done").format(fname_only, bytes_written))
                 return
 
             except Exception as e:
@@ -231,8 +351,10 @@ class WorkerOperations:
 
                 self._safe_unlink(out)
 
-                if attempt < max_retries - 1:
-                    time.sleep(0.25)
+                response = getattr(e, "response", None)
+                missing = response is not None and response.status_code == 404
+                if attempt < max_retries - 1 and not missing:
+                    wait_before_retry(attempt, lambda: not self.is_running)
                 else:
                     if str(e) == "HASH_MISMATCH":
                         err_msg = self.T("log_err_sha256").format(fname_only)
@@ -279,7 +401,7 @@ class WorkerOperations:
                             f"{url}\n\tout={fname}\n\tdir={dirc}\n\tchecksum=sha-256={fhash}\n"
                         )
 
-                max_concurrent = str(min(16, max(8, (os.cpu_count() or 4) * 2)))
+                max_concurrent = str(getattr(self, "dl_workers", min(16, max(8, (os.cpu_count() or 4) * 2))))
 
                 if not adv:
                     self.log("")
@@ -297,21 +419,23 @@ class WorkerOperations:
                         "--no-conf",
                         "--console-log-level=notice",
                         "--file-allocation=none",
+                        f"--disk-cache={ARIA_DISK_CACHE}",
+                        "--reuse-uri=true",
+                        "--optimize-concurrent-downloads=true",
                         "--summary-interval=1",
                         "--download-result=hide",
                         "--auto-file-renaming=false",
                         "--allow-overwrite=true",
-                        f"--certificate={self.req_cert_crt}",
-                        f"--private-key={self.req_cert_key}",
+                        *self._aria_identity_args(),
                         f"--header=User-Agent: {self.user_agent}",
-                        "--check-certificate=false",
+                        *self._aria_tls_args(),
                         "--min-split-size=1M",
                         "-j",
                         max_concurrent,
                         "-x",
-                        "8",
+                        str(ARIA_SPLIT),
                         "-s",
-                        "8",
+                        str(ARIA_SPLIT),
                         "-i",
                         dl_tmp_path,
                     ],
@@ -375,7 +499,7 @@ class WorkerOperations:
                     self._safe_unlink(dl_tmp_path)
 
         completed = 0
-        workers = min(20, max(8, (os.cpu_count() or 4) * 2))
+        workers = getattr(self, "dl_workers", min(20, max(8, (os.cpu_count() or 4) * 2)))
 
         if not adv:
             self.log("")
@@ -385,14 +509,18 @@ class WorkerOperations:
                 self.T("log_tp_start").format(workers, total)
             )
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        ex = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+        self._active_executor = ex
+        try:
             futs = []
             for url, dirc, fname, fhash in dltable:
+                if not self.is_running:
+                    raise RuntimeError("STOPPED")
                 os.makedirs(dirc, exist_ok=True)
                 full_dst = os.path.join(dirc, fname)
                 exp_sz = self.expected_sizes.get(full_dst) if hasattr(self, "expected_sizes") else None
                 futs.append(
-                    ex.submit(self.dlfile, url, full_dst, fhash, False, exp_sz)
+                    ex.submit(self.dlfile, url, full_dst, fhash, True, exp_sz)
                 )
             try:
                 for f in concurrent.futures.as_completed(futs):
@@ -409,12 +537,20 @@ class WorkerOperations:
                 for fut in futs:
                     fut.cancel()
                 raise
+        finally:
+            self._active_executor = None
+            ex.shutdown(wait=True, cancel_futures=True)
 
     def _verify_single_file(self, path, expected_hash):
+        core = getattr(self, "core", None)
         exp_sz = self.expected_sizes.get(path, 0) if hasattr(self, "expected_sizes") else 0
         if self._is_verified(path) and os.path.exists(path):
             actual_sz = os.path.getsize(path)
             if actual_sz > 0 and (exp_sz == 0 or actual_sz == exp_sz):
+                if path.lower().endswith(".nca") and core is not None and hasattr(core, "verify_nca_rsa_signature"):
+                    if not core.verify_nca_rsa_signature(path):
+                        self._safe_unlink(path)
+                        raise RuntimeError(self.T("err_nx_rsa_signature").format(os.path.basename(path)))
                 return path, expected_hash.lower(), expected_hash.lower()
 
         if hasattr(hashlib, "file_digest"):
@@ -428,6 +564,10 @@ class WorkerOperations:
             computed_hash = h.hexdigest()
 
         if computed_hash == expected_hash.lower():
+            if path.lower().endswith(".nca") and core is not None and hasattr(core, "verify_nca_rsa_signature"):
+                if not core.verify_nca_rsa_signature(path):
+                    self._safe_unlink(path)
+                    raise RuntimeError(self.T("err_nx_rsa_signature").format(os.path.basename(path)))
             self._mark_verified(path)
 
         return path, computed_hash, expected_hash

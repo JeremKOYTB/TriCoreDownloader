@@ -1,24 +1,26 @@
+import hashlib
 import os
 import sys
-import platform
 import subprocess
 import re
+import ssl
+import http.client
+import urllib.request
+import urllib.error
 from pathlib import Path
 
-import requests
-import urllib3
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
     QPushButton, QStackedWidget, QFrame, QDialog, QStyle,
-    QFileDialog, QInputDialog, QApplication, QSizePolicy
+    QFileDialog, QInputDialog, QApplication, QSizePolicy, QCheckBox
 )
-from PyQt6.QtCore import Qt, QUrl, QEventLoop
+from PyQt6.QtCore import Qt, QUrl
 from PyQt6.QtGui import QDesktopServices, QColor, QPalette
 
 from .custom_widgets import ClickableLineEdit
-from .config import save_config
+from .config import save_config, HACTOOL_SHA256, detect_hactool_target, _T
+from . import app_utils_dialogs as net_security
 
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 
 def _is_dialog_light_mode(main_win) -> bool:
@@ -56,6 +58,8 @@ class PathMessageDialog(QDialog):
         if not self.main_win:
             self.main_win = QApplication.activeWindow()
         super().__init__(self.main_win)
+        if icon_pixmap != QStyle.StandardPixmap.SP_MessageBoxCritical:
+            self.setProperty("tcdNoErrorShake", True)
         self.setWindowTitle(title)
         self.setModal(True)
         self.setFixedWidth(460)
@@ -120,7 +124,8 @@ class PathMessageDialog(QDialog):
         btn_layout.setContentsMargins(0, 4, 0, 0)
         btn_layout.addStretch()
 
-        btn_ok = QPushButton("OK", self)
+        ok_label = self.main_win.T("btn_ok") if (self.main_win and hasattr(self.main_win, "T")) else _T("btn_ok")
+        btn_ok = QPushButton(ok_label, self)
         btn_ok.setFixedSize(80, 32)
         btn_ok.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_ok.clicked.connect(self.accept)
@@ -142,6 +147,7 @@ class HactoolIntroDialog(QDialog):
         if not self.main_win:
             self.main_win = QApplication.activeWindow()
         super().__init__(self.main_win)
+        self.setProperty("tcdNoErrorShake", True)
         self.setWindowTitle(title)
         self.setModal(True)
         self.setFixedWidth(640)
@@ -203,10 +209,10 @@ class HactoolIntroDialog(QDialog):
         btn_layout.setContentsMargins(0, 8, 0, 0)
         btn_layout.setSpacing(8)
 
-        tr_obj = self.main_win if (self.main_win and hasattr(self.main_win, "T")) else self
-        btn_dl_txt = tr_obj.T("btn_hactool_auto_dl") if hasattr(tr_obj, "T") else "Télécharger automatiquement"
-        btn_br_txt = tr_obj.T("btn_hactool_open_browser") if hasattr(tr_obj, "T") else "Ouvrir dans le navigateur"
-        btn_cancel_txt = tr_obj.T("btn_cancel") if hasattr(tr_obj, "T") else "Annuler"
+        _tr = self.main_win.T if (self.main_win and hasattr(self.main_win, "T")) else _T
+        btn_dl_txt = _tr("btn_hactool_auto_dl")
+        btn_br_txt = _tr("btn_hactool_open_browser")
+        btn_cancel_txt = _tr("btn_cancel")
 
         self.btn_dl = QPushButton(btn_dl_txt, self)
         self.btn_dl.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -249,6 +255,7 @@ class HactoolExistsDialog(QDialog):
         if not self.main_win:
             self.main_win = QApplication.activeWindow()
         super().__init__(self.main_win)
+        self.setProperty("tcdNoErrorShake", True)
         self.setWindowTitle(title)
         self.setModal(True)
         self.setFixedWidth(480)
@@ -285,10 +292,10 @@ class HactoolExistsDialog(QDialog):
         btn_layout.setContentsMargins(0, 8, 0, 0)
         btn_layout.setSpacing(8)
 
-        tr_obj = self.main_win if (self.main_win and hasattr(self.main_win, "T")) else self
-        btn_use_txt = tr_obj.T("btn_hactool_use_existing") if hasattr(tr_obj, "T") else "Utiliser l'existant"
-        btn_rep_txt = tr_obj.T("btn_hactool_replace") if hasattr(tr_obj, "T") else "Remplacer"
-        btn_cancel_txt = tr_obj.T("btn_cancel") if hasattr(tr_obj, "T") else "Annuler"
+        _tr = self.main_win.T if (self.main_win and hasattr(self.main_win, "T")) else _T
+        btn_use_txt = _tr("btn_hactool_use_existing")
+        btn_rep_txt = _tr("btn_hactool_replace")
+        btn_cancel_txt = _tr("btn_cancel")
 
         self.btn_use = QPushButton(btn_use_txt, self)
         self.btn_use.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -518,6 +525,20 @@ class UiTabsSettingsPathsMixin:
         grid_out.addWidget(self.btn_suggest, 0, 3)
 
         layout_paths.addLayout(grid_out)
+
+        folder_opts_layout = QHBoxLayout()
+        folder_opts_layout.setContentsMargins(0, 6, 0, 0)
+        folder_opts_layout.setSpacing(28)
+
+        self.chk_ask_open_folder = QCheckBox(self.T("chk_ask_open_folder"))
+        self.chk_auto_open_folder = QCheckBox(self.T("chk_auto_open_folder"))
+
+        folder_opts_layout.addStretch()
+        folder_opts_layout.addWidget(self.chk_ask_open_folder)
+        folder_opts_layout.addWidget(self.chk_auto_open_folder)
+        folder_opts_layout.addStretch()
+        layout_paths.addLayout(folder_opts_layout)
+
         parent_layout.addWidget(self.grp_paths)
 
         self.browse_buttons = [
@@ -558,6 +579,31 @@ class UiTabsSettingsPathsMixin:
         self.btn_suggest.clicked.connect(self.suggest_export_folder)
         self.input_output.textChanged.connect(self.on_output_dir_changed)
 
+        def _on_ask_open_changed(checked):
+            m = getattr(self, "current_console", "NX").lower()
+            self.config[f"ask_open_folder_{m}"] = bool(checked)
+            if checked:
+                self.chk_auto_open_folder.blockSignals(True)
+                self.chk_auto_open_folder.setChecked(False)
+                self.config[f"auto_open_folder_{m}"] = False
+                self.chk_auto_open_folder.blockSignals(False)
+            if hasattr(self, "trigger_auto_save"):
+                self.trigger_auto_save()
+
+        def _on_auto_open_changed(checked):
+            m = getattr(self, "current_console", "NX").lower()
+            self.config[f"auto_open_folder_{m}"] = bool(checked)
+            if checked:
+                self.chk_ask_open_folder.blockSignals(True)
+                self.chk_ask_open_folder.setChecked(False)
+                self.config[f"ask_open_folder_{m}"] = False
+                self.chk_ask_open_folder.blockSignals(False)
+            if hasattr(self, "trigger_auto_save"):
+                self.trigger_auto_save()
+
+        self.chk_ask_open_folder.toggled.connect(_on_ask_open_changed)
+        self.chk_auto_open_folder.toggled.connect(_on_auto_open_changed)
+
         self.input_hactool.textChanged.connect(lambda t: self._on_path_input_changed("hactool", t))
         self.input_keys.textChanged.connect(lambda t: self._on_path_input_changed("prod_keys", t))
         self.input_prodinfo.textChanged.connect(lambda t: self._on_path_input_changed("prodinfo", t))
@@ -593,36 +639,7 @@ class UiTabsSettingsPathsMixin:
         return opened
 
     def _detect_hactool_target(self):
-        system = sys.platform
-        machine = platform.machine().lower()
-
-        if system == "win32":
-            if "64" in machine or "arm" in machine or platform.architecture()[0] == "64bit":
-                return "hactool-Windowsx-64.exe", "hactool.exe"
-        elif system == "darwin":
-            is_silicon = machine in ("arm64", "aarch64")
-            if not is_silicon:
-                try:
-                    res = subprocess.run(
-                        ["sysctl", "-n", "sysctl.proc_translated"],
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        text=True,
-                        timeout=2
-                    )
-                    if res.stdout.strip() == "1":
-                        is_silicon = True
-                except Exception:
-                    pass
-            if is_silicon:
-                return "hactool-macOS-Silicon", "hactool"
-            else:
-                return "hactool-macOS-intel", "hactool"
-        elif system.startswith("linux"):
-            if machine in ("x86_64", "amd64"):
-                return "hactool-Linux-x64", "hactool"
-
-        return None, None
+        return detect_hactool_target()
 
     def _prepare_and_verify_hactool_binary(self, target_final):
         if sys.platform != "win32":
@@ -648,6 +665,45 @@ class UiTabsSettingsPathsMixin:
             timeout=4,
             **flags
         )
+
+    def _open_hactool_url(self, url):
+        request = urllib.request.Request(url, headers={"User-Agent": "TriCoreDownloader"})
+        return net_security.urlopen(request, timeout=15, user_initiated=True)
+
+    def _download_hactool_file(self, url, fallback_url, target_tmp, remote_binary):
+        try:
+            try:
+                response = self._open_hactool_url(url)
+            except urllib.error.HTTPError as e:
+                if e.code != 404:
+                    raise
+                response = self._open_hactool_url(fallback_url)
+
+            with response, open(target_tmp, "wb") as f:
+                expected = response.headers.get("Content-Length", "")
+                for chunk in iter(lambda: response.read(128 * 1024), b""):
+                    f.write(chunk)
+
+            if expected.isdigit() and os.path.getsize(target_tmp) != int(expected):
+                raise RuntimeError(self.T("hactool_err_net"))
+
+            with open(target_tmp, "rb") as f:
+                digest = hashlib.file_digest(f, "sha256").hexdigest()
+            if digest != HACTOOL_SHA256.get(remote_binary):
+                raise RuntimeError(self.T("hactool_err_hash"))
+
+        except urllib.error.HTTPError as e:
+            if e.code == 403:
+                raise RuntimeError(self.T("hactool_err_403"))
+            if e.code == 404:
+                raise RuntimeError(self.T("hactool_err_404").format(binary=remote_binary))
+            raise RuntimeError(self.T("hactool_err_http").format(code=e.code))
+        except (urllib.error.URLError, ConnectionError, TimeoutError, ssl.SSLError, http.client.HTTPException) as e:
+            if net_security.is_certificate_error(e):
+                raise RuntimeError(self.T("tls_blocked_error"))
+            if isinstance(getattr(e, "reason", e), TimeoutError):
+                raise RuntimeError(self.T("hactool_err_timeout"))
+            raise RuntimeError(self.T("hactool_err_net"))
 
     def auto_download_hactool(self):
         hactool_url = "https://github.com/JeremKOYTB/TriCoreDownloader/tree/main/hactool"
@@ -682,14 +738,15 @@ class UiTabsSettingsPathsMixin:
                 options[2]: ("hactool-macOS-intel", "hactool"),
                 options[3]: ("hactool-Linux-x64", "hactool")
             }
-            chosen_item, ok = QInputDialog.getItem(
-                win,
-                self.T("hactool_select_title"),
-                self.T("hactool_select_msg"),
-                options,
-                0,
-                False
-            )
+            input_dlg = QInputDialog(win)
+            input_dlg.setWindowTitle(self.T("hactool_select_title"))
+            input_dlg.setLabelText(self.T("hactool_select_msg"))
+            input_dlg.setComboBoxItems(options)
+            input_dlg.setComboBoxEditable(False)
+            input_dlg.setOkButtonText(self.T("btn_ok"))
+            input_dlg.setCancelButtonText(self.T("btn_cancel"))
+            ok = input_dlg.exec() == QInputDialog.DialogCode.Accepted
+            chosen_item = input_dlg.textValue()
             if not ok or not chosen_item:
                 return
             remote_binary, local_binary = file_map[chosen_item]
@@ -717,7 +774,7 @@ class UiTabsSettingsPathsMixin:
                 return
             elif exists_dlg.choice == "use":
                 try:
-                    self._prepare_and_verify_hactool_binary(target_final)
+                    net_security.run_off_ui_thread(self._prepare_and_verify_hactool_binary, target_final)
                 except Exception as e:
                     err_dlg = PathMessageDialog(
                         self.T("hactool_err_title"),
@@ -764,70 +821,36 @@ class UiTabsSettingsPathsMixin:
         target_tmp = os.path.join(dest_dir, f".{local_binary}.download.tmp")
 
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        session = requests.Session()
+        failure = None
         try:
-            resp = None
-            try:
-                try:
-                    resp = session.get(url, stream=True, timeout=15)
-                except requests.exceptions.SSLError:
-                    resp = session.get(url, stream=True, timeout=15, verify=False)
-                if resp.status_code == 404:
-                    resp.close()
-                    try:
-                        resp = session.get(fallback_url, stream=True, timeout=15)
-                    except requests.exceptions.SSLError:
-                        resp = session.get(fallback_url, stream=True, timeout=15, verify=False)
-                resp.raise_for_status()
-            except requests.exceptions.HTTPError:
-                status = resp.status_code if resp is not None else 0
-                if status == 403:
-                    raise RuntimeError(self.T("hactool_err_403"))
-                elif status == 404:
-                    raise RuntimeError(self.T("hactool_err_404").format(binary=remote_binary))
-                else:
-                    raise RuntimeError(self.T("hactool_err_http").format(code=status))
-            except requests.exceptions.ConnectionError:
-                raise RuntimeError(self.T("hactool_err_net"))
-            except requests.exceptions.Timeout:
-                raise RuntimeError(self.T("hactool_err_timeout"))
+            net_security.run_off_ui_thread(self._download_hactool_file, url, fallback_url, target_tmp, remote_binary)
 
-            with open(target_tmp, "wb") as f:
-                for chunk in resp.iter_content(chunk_size=128 * 1024):
-                    if chunk:
-                        f.write(chunk)
-                        QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
-
-            if os.path.exists(target_final):
-                try:
-                    os.remove(target_final)
-                except Exception:
-                    pass
             os.replace(target_tmp, target_final)
 
             try:
-                self._prepare_and_verify_hactool_binary(target_final)
+                net_security.run_off_ui_thread(self._prepare_and_verify_hactool_binary, target_final)
             except Exception as e:
                 raise RuntimeError(f"{self.T('hactool_err_exec')}\n({e})")
 
         except Exception as e:
+            failure = str(e)
             if os.path.exists(target_tmp):
                 try:
                     os.remove(target_tmp)
                 except Exception:
                     pass
+        finally:
             QApplication.restoreOverrideCursor()
+
+        if failure is not None:
             err_dlg = PathMessageDialog(
                 self.T("hactool_err_title"),
-                str(e),
+                failure,
                 QStyle.StandardPixmap.SP_MessageBoxCritical,
                 win
             )
             err_dlg.exec()
             return
-        finally:
-            session.close()
-            QApplication.restoreOverrideCursor()
 
         self.input_hactool.setText(target_final)
         self.config["hactool"] = target_final
@@ -872,6 +895,8 @@ class UiTabsSettingsPathsMixin:
             self.lbl_keys.setText(self.T("lbl_keys"))
         if hasattr(self, "lbl_prodinfo"):
             self.lbl_prodinfo.setText(self.T("lbl_prodinfo"))
+        if hasattr(self, "chk_use_aria2c"):
+            self.chk_use_aria2c.setText(self.T("chk_use_aria2c"))
         if hasattr(self, "lbl_boot9"):
             self.lbl_boot9.setText(self.T("lbl_boot9"))
         if hasattr(self, "input_boot9"):
@@ -880,6 +905,10 @@ class UiTabsSettingsPathsMixin:
             self.lbl_otp.setText(self.T("lbl_otp"))
         if hasattr(self, "lbl_out"):
             self.lbl_out.setText(self.T("lbl_out"))
+        if hasattr(self, "chk_ask_open_folder"):
+            self.chk_ask_open_folder.setText(self.T("chk_ask_open_folder"))
+        if hasattr(self, "chk_auto_open_folder"):
+            self.chk_auto_open_folder.setText(self.T("chk_auto_open_folder"))
         if hasattr(self, "btn_suggest"):
             self.btn_suggest.setText(self.T("btn_suggest"))
         if hasattr(self, "browse_buttons"):

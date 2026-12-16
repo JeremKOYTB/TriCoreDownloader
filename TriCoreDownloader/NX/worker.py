@@ -1,4 +1,3 @@
-import binascii
 import concurrent.futures
 import hashlib
 import logging
@@ -22,16 +21,42 @@ import requests
 from requests.adapters import HTTPAdapter
 import urllib3
 from urllib3.connection import HTTPConnection
-from urllib3.util.retry import Retry
 
-from .switch_core import NSPRepacker, SwitchCore, _write_bytes_fast
+from .switch_core import (
+    NINTENDO_CDN_CA,
+    load_client_identity,
+    nintendo_context,
+    unverified_context,
+)
+from .switch_core import (
+    key_store_files,
+    pkcs12_bundle,
+    remove_key_store_copies,
+    restrict_to_current_user,
+    shred_folder,
+    write_private_file,
+)
+from .switch_core import (
+    HACTOOL_TIMEOUT,
+    NSPRepacker,
+    SwitchCore,
+    _write_bytes_fast,
+    resolve_hactool,
+    sanitize_nx_folder_name,
+)
 from .worker_ops import WorkerOperations
+from ..app_downloader import find_aria2c
+from .. import app_utils_dialogs as net_security
+from ..app_utils_dialogs import SocketAborter
 
 try:
-    from ..config import APPDATA_DIR, IS_STORE_PYTHON
+    from ..config import APPDATA_DIR, IS_STORE_PYTHON, SAFE_TCP_RCVBUF, get_title_name, is_macos_apple_silicon
 except Exception:
     APPDATA_DIR = None
     IS_STORE_PYTHON = False
+    SAFE_TCP_RCVBUF = 1048576
+    get_title_name = lambda _c, _t: ""
+    is_macos_apple_silicon = lambda: False
 
 logging.getLogger("urllib3").setLevel(logging.WARNING)
 logging.getLogger("requests").setLevel(logging.WARNING)
@@ -39,15 +64,29 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 RE_DEVICE_ID = re.compile(r"device_id=[a-fA-F0-9]+", re.IGNORECASE)
 RE_DID = re.compile(r"did:[a-fA-F0-9]+", re.IGNORECASE)
+NX_USER_AGENT_VERSION = "23.6.0-1.0"
 
 
 class _FastTCPAdapter(HTTPAdapter):
+    def __init__(self, *args, ssl_context=None, **kwargs):
+        self._ssl_context = ssl_context
+        super().__init__(*args, **kwargs)
+
+    def proxy_manager_for(self, proxy, **proxy_kwargs):
+        if self._ssl_context is not None:
+            proxy_kwargs["ssl_context"] = self._ssl_context
+        return super().proxy_manager_for(proxy, **proxy_kwargs)
+
     def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
         sock_opts = list(HTTPConnection.default_socket_options) + [
             (socket.IPPROTO_TCP, socket.TCP_NODELAY, 1),
             (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1),
         ]
+        if SAFE_TCP_RCVBUF > 0:
+            sock_opts.append((socket.SOL_SOCKET, socket.SO_RCVBUF, SAFE_TCP_RCVBUF))
         pool_kwargs["socket_options"] = sock_opts
+        if self._ssl_context is not None:
+            pool_kwargs["ssl_context"] = self._ssl_context
         super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
 
 
@@ -65,30 +104,7 @@ def _detect_os_and_arch_for_log(unknown_str=""):
     arch_str = unknown_str
 
     if sys.platform == "darwin":
-        is_arm = raw_m.startswith("arm64") or raw_m.startswith("aarch64")
-        if not is_arm and hasattr(os, "uname"):
-            try:
-                um = (os.uname().machine or "").strip().lower()
-                if um.startswith("arm64") or um.startswith("aarch64"):
-                    is_arm = True
-            except Exception:
-                pass
-        if not is_arm:
-            for k in ("hw.optional.arm64", "sysctl.proc_translated"):
-                try:
-                    res = subprocess.run(
-                        ["sysctl", "-n", k],
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.DEVNULL,
-                        text=True,
-                        timeout=1,
-                    )
-                    if res.stdout.strip() == "1":
-                        is_arm = True
-                        break
-                except Exception:
-                    pass
-        if is_arm:
+        if is_macos_apple_silicon():
             arch_str = f"arm64 / Apple Silicon ({platform.architecture()[0]})"
         elif raw_m in ("x86_64", "amd64", "x64"):
             arch_str = f"x64 / Intel ({platform.architecture()[0]})"
@@ -111,6 +127,7 @@ class DownloaderWorker(QThread, WorkerOperations):
     log_replace_signal = pyqtSignal(str)
     progress_signal = pyqtSignal(int, int)
     finished_signal = pyqtSignal(bool, str)
+    ask_overwrite_signal = pyqtSignal(str)
 
     def __init__(self, version, config):
         super().__init__()
@@ -123,12 +140,16 @@ class DownloaderWorker(QThread, WorkerOperations):
 
         self.seen_titles, self.queued_ncas = set(), set()
         self.expected_hashes, self.expected_sizes = {}, {}
+        self.nca_meta = {}
         self.update_files, self.update_dls = [], []
         self.verified_files = set()
         self._active_procs = set()
+        self._overwrite_choice = None
+        self._overwrite_event = threading.Event()
         self._last_progress_msg = ""
         self._last_emitted_pct = -1
         self._privacy_notice_shown = False
+        self._unredacted_did_logged = False
         (
             self.sv_nca_fat,
             self.sv_nca_exfat,
@@ -153,7 +174,7 @@ class DownloaderWorker(QThread, WorkerOperations):
 
         self.use_aria2c = self.config.get("use_aria2c", False)
         self.aria2c_path = (
-            self.config.get("aria2c_path", "") if self.use_aria2c else None
+            find_aria2c(self.config.get("aria2c_path", "")) if self.use_aria2c else None
         )
 
         if APPDATA_DIR is not None:
@@ -170,31 +191,88 @@ class DownloaderWorker(QThread, WorkerOperations):
 
         self.req_cert_crt = os.path.join(self.keys_dir, "switch_client.crt")
         self.req_cert_key = os.path.join(self.keys_dir, "switch_client.key")
+        self.req_cert_p12 = os.path.join(self.keys_dir, "switch_client.p12")
+        self.req_ca_pem = os.path.join(self.keys_dir, "nintendo_cdn_ca.pem")
+        self._tls_disabled = False
+        self._key_store_cleanup = None
 
+        cpu_count = os.cpu_count() or 4
+        if cpu_count <= 2:
+            self.dl_workers = 6
+            self.vr_workers = 2
+            self.pack_workers = 1
+        elif cpu_count <= 4:
+            self.dl_workers = 10
+            self.vr_workers = 4
+            self.pack_workers = 2
+        elif cpu_count <= 8:
+            self.dl_workers = 16
+            self.vr_workers = 6
+            self.pack_workers = 4
+        else:
+            self.dl_workers = min(32, max(16, cpu_count * 2))
+            self.vr_workers = min(16, max(6, cpu_count - 2))
+            self.pack_workers = min(8, max(4, cpu_count // 2))
+
+        self._client_identity = None
+        self._active_executor = None
         self.http_session = requests.Session()
-        adapter = _FastTCPAdapter(
-            max_retries=Retry(
-                total=5,
-                backoff_factor=0.2,
-                status_forcelist=[429, 500, 502, 503, 504],
-            ),
-            pool_connections=64,
-            pool_maxsize=64,
-            pool_block=False,
-        )
-        self.http_session.mount("https://", adapter)
-        self.http_session.mount("http://", adapter)
+        self._aborter = SocketAborter()
+        self._mount_adapter(nintendo_context())
         self.http_session.headers.update({"Connection": "keep-alive"})
 
         self.core = None
         self._strings_cache = None
+        self.extraction_warning = None
+
+    def _mount_adapter(self, ssl_context):
+        pool_sz = max(96, self.dl_workers * 4)
+        adapter = _FastTCPAdapter(
+            max_retries=0,
+            pool_connections=pool_sz,
+            pool_maxsize=pool_sz,
+            pool_block=False,
+            ssl_context=ssl_context,
+        )
+        self.http_session.mount("https://", adapter)
+        self.http_session.mount("http://", adapter)
+        self._aborter.track(self.http_session)
+
+    def _client_context(self, verify):
+        context = nintendo_context() if verify else unverified_context()
+        if self._client_identity:
+            load_client_identity(context, *self._client_identity, self.keys_dir)
+        return context
+
+    def _disable_tls_verification(self):
+        self._tls_disabled = True
+        self.http_session.verify = False
+        self._mount_adapter(self._client_context(False))
+
+    def allow_unverified(self, host):
+        if not net_security.allow_unverified(host):
+            return False
+        self._disable_tls_verification()
+        return True
 
     def T(self, key, default=None):
         if self._strings_cache is None:
-            from ..Languages.locales import STRINGS
-            lang_key = str(self.lang).lower()
-            self._strings_cache = STRINGS.get(lang_key) or STRINGS.get(lang_key.upper()) or STRINGS.get("en", {})
+            from ..Languages.locales import get_locale_dict
+            self._strings_cache = get_locale_dict(self.lang)
         return self._strings_cache.get(key, default if default is not None else key)
+
+    def receive_overwrite_choice(self, choice):
+        self._overwrite_choice = bool(choice)
+        self._overwrite_event.set()
+
+    def prompt_overwrite(self, version_label):
+        self._overwrite_choice = None
+        self._overwrite_event.clear()
+        if not self.is_running:
+            return False
+        self.ask_overwrite_signal.emit(str(version_label))
+        self._overwrite_event.wait()
+        return bool(self._overwrite_choice) and self.is_running
 
     def sanitize_log(self, text):
         if not isinstance(text, str):
@@ -209,6 +287,10 @@ class DownloaderWorker(QThread, WorkerOperations):
                     text = text.replace(self.device_id[:8], "[REDACTED_DID]")
             text = RE_DEVICE_ID.sub("device_id=[REDACTED_DID]", text)
             text = RE_DID.sub("did:[REDACTED_DID]", text)
+        elif not self.config.get("hide_privacy_warning", False):
+            if RE_DEVICE_ID.search(text) or RE_DID.search(text):
+                self._unredacted_did_logged = True
+                text = f"{text}{self.T('log_privacy_inline_warn')}"
 
         return text
 
@@ -237,6 +319,17 @@ class DownloaderWorker(QThread, WorkerOperations):
             self.log_signal.emit(self.T("log_privacy_warn_msg1"))
             self.log_signal.emit(self.T("log_privacy_warn_msg2"))
 
+    def _emit_privacy_end_banner(self):
+        if (
+            self.config.get("advanced_logs", False)
+            and not self.config.get("redact_privacy_info", False)
+            and not self.config.get("hide_privacy_warning", False)
+            and getattr(self, "_unredacted_did_logged", False)
+        ):
+            self.log_signal.emit(self.T("log_privacy_warn_title"))
+            self.log_signal.emit(self.T("log_privacy_warn_msg1"))
+            self.log_signal.emit(self.T("log_privacy_warn_msg2"))
+
     def _emit_progress_throttled(self, val, total=100):
         if val != self._last_emitted_pct or val in (0, 100):
             self._last_emitted_pct = val
@@ -251,7 +344,13 @@ class DownloaderWorker(QThread, WorkerOperations):
         empty_char = " " if sys.platform == "win32" or os.name == "nt" else "░"
         bar_str = "█" * bars + empty_char * (20 - bars)
 
-        msg = f"{prefix} [{bar_str}] {pct:>3}%"
+        steps = ["log_dl_cnmt", "log_dl_ncas", "log_verifying_files", "log_compressing_zip"]
+        if self.config.get("build_nsp", False):
+            steps.append("log_building_nsp")
+        if self.config.get("nx_extract", False):
+            steps.append("log_extracting_nx")
+        label_width = max(len(self.T(step)) for step in steps)
+        msg = f"{prefix:<{label_width}} [{bar_str}] {pct:>3}%"
         msg = self.sanitize_log(msg)
 
         if is_first:
@@ -282,67 +381,6 @@ class DownloaderWorker(QThread, WorkerOperations):
 
         except Exception as e:
             raise RuntimeError(self.T("err_nx_temp_storage").format(e))
-
-    def dlfile(self, url, out, fhash=None, force_requests=False, expected_size=None):
-        try:
-            super().dlfile(
-                url,
-                out,
-                fhash=fhash,
-                force_requests=force_requests,
-                expected_size=expected_size,
-            )
-        except Exception as e:
-            if str(e) == "STOPPED":
-                raise
-            if "atumn.hac." in url:
-                fallback_url = url.replace("atumn.hac.", "sun.hac.")
-                self.log_adv(
-                    self.T("log_http_cdn_fallback").format(os.path.basename(out))
-                )
-                try:
-                    super().dlfile(
-                        fallback_url,
-                        out,
-                        fhash=fhash,
-                        force_requests=force_requests,
-                        expected_size=expected_size,
-                    )
-                    return
-                except Exception as fb_err:
-                    if str(fb_err) == "STOPPED":
-                        raise RuntimeError("STOPPED")
-            raise e
-
-    def nin_request(self, method, url, **kwargs):
-        try:
-            return super().nin_request(method, url, **kwargs)
-        except requests.exceptions.HTTPError as e:
-            if (
-                e.response is not None
-                and e.response.status_code == 404
-                and "010000000000081b" in url.lower()
-            ):
-                raise e
-            if "atumn.hac." in url:
-                fallback_url = url.replace("atumn.hac.", "sun.hac.")
-                self.log_adv(self.T("log_http_cdn_fallback").format(url))
-                try:
-                    return super().nin_request(method, fallback_url, **kwargs)
-                except Exception:
-                    pass
-            raise e
-        except Exception as e:
-            if str(e) == "STOPPED":
-                raise
-            if "atumn.hac." in url:
-                fallback_url = url.replace("atumn.hac.", "sun.hac.")
-                self.log_adv(self.T("log_http_cdn_fallback").format(url))
-                try:
-                    return super().nin_request(method, fallback_url, **kwargs)
-                except Exception:
-                    pass
-            raise e
 
     def _download_cnmt_nca_fast(self, p, cnmt_id, cnmt_nca):
         expected_prefix = cnmt_id.lower()[:32]
@@ -402,21 +440,21 @@ class DownloaderWorker(QThread, WorkerOperations):
                 if t_id_lower == "010000000000081b":
                     with self._dl_lock:
                         self.sv_nca_exfat = ""
+                else:
+                    self.log(self.T("warn_nx_title_404").format(t_id_lower))
                 return
             raise
         except Exception as e:
-            if str(e) == "STOPPED":
+            if str(e) == "STOPPED" or not self.is_running:
                 raise RuntimeError("STOPPED")
-            if t_id_lower == "010000000000081b":
-                with self._dl_lock:
-                    self.sv_nca_exfat = ""
-            return
+            raise
 
         if is_su:
             self.log_adv(self.T("log_adv_dl_su_cnmt").format(cnmt_id))
 
         cnmt_nca = os.path.join(self.raw_dir, f"{cnmt_id}.cnmt.nca")
         with self._dl_lock:
+            self.nca_meta[os.path.normcase(os.path.abspath(cnmt_nca))] = t_id_lower
             if cnmt_nca not in self.update_files:
                 self.update_files.append(cnmt_nca)
             if cnmt_nca not in self.pfs0_map["meta_nca"]:
@@ -426,9 +464,11 @@ class DownloaderWorker(QThread, WorkerOperations):
         parsed_data = self.core.parse_cnmt(cnmt_nca, self.raw_dir, nca_bytes=cnmt_raw_bytes)
 
         if is_su:
-            workers = min(20, max(8, (os.cpu_count() or 4) * 2))
+            workers = self.dl_workers
             self.log_adv(self.T("log_adv_su_pool").format(workers, len(parsed_data)))
-            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+            ex = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+            self._active_executor = ex
+            try:
                 futures = [
                     ex.submit(self.dltitle, n_t_id, ver, False)
                     for n_t_id, ver, _ in parsed_data
@@ -444,6 +484,9 @@ class DownloaderWorker(QThread, WorkerOperations):
                     for fut in futures:
                         fut.cancel()
                     raise
+            finally:
+                self._active_executor = None
+                ex.shutdown(wait=True, cancel_futures=True)
         else:
             added_count = 0
             with self._dl_lock:
@@ -457,6 +500,7 @@ class DownloaderWorker(QThread, WorkerOperations):
                         self.queued_ncas.add(nca_id)
                         added_count += 1
                         nca_target = os.path.join(self.raw_dir, f"{nca_id}.nca")
+                        self.nca_meta[os.path.normcase(os.path.abspath(nca_target))] = t_id_lower
                         self.update_files.append(nca_target)
 
                         if entry_type in self.pfs0_map:
@@ -513,16 +557,17 @@ class DownloaderWorker(QThread, WorkerOperations):
                 self.log_adv(self.T("log_adv_ident_ram_ok").format(comm_ver, sdk_title))
 
         if not sdk_found:
-            configured_hactool = self.config.get("hactool", "").strip()
-            default_bin = "hactool.exe" if sys.platform == "win32" else "hactool"
-            hactool_bin = configured_hactool or shutil.which(default_bin) or default_bin
-            prod_keys = self.config.get("prod_keys", "")
+            hactool_bin = resolve_hactool(self.config.get("hactool", ""))
+            prod_keys = os.path.abspath(self.config.get("prod_keys", ""))
 
             tmp_romfs = os.path.join(self.raw_dir, f"_ident_romfs_{int(time.time())}")
             try:
-                cmd = [hactool_bin, "-k", prod_keys, sv_path, f"--romfsdir={tmp_romfs}"]
+                if not hactool_bin:
+                    raise RuntimeError(self.T("err_hactool").format("hactool"))
+                cmd = [hactool_bin, "-k", prod_keys, os.path.abspath(sv_path), f"--romfsdir={os.path.abspath(tmp_romfs)}"]
                 res = subprocess.run(
                     cmd,
+                    timeout=HACTOOL_TIMEOUT,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     **({"creationflags": 0x08000000} if sys.platform == "win32" or os.name == "nt" else {})
@@ -566,14 +611,182 @@ class DownloaderWorker(QThread, WorkerOperations):
                     shutil.rmtree(tmp_romfs, ignore_errors=True)
 
         if sdk_found and sdk_title:
-            identity_line = f"Firmware {comm_ver} ({sdk_title}) ({real_full_ver})"
+            identity_line = f"{self.T('nx_fw_identity_fmt').format(comm_ver, sdk_title)} ({real_full_ver})"
             self.log_adv(self.T("log_adv_ident_resolved").format(identity_line))
             return identity_line
 
         return None
 
+    def _check_disk_space(self):
+        copies = 2
+        if self.config.get("build_nsp", False):
+            copies += 1
+        if self.config.get("nx_extract", False):
+            copies += 1
+        needed = sum(self.expected_sizes.values()) * copies + 100 * 1024 * 1024
+        free = shutil.disk_usage(self.raw_dir).free
+        if free < needed:
+            raise RuntimeError(
+                self.T("err_disk_space").format(f"{needed / 1024 ** 3:.1f}", f"{free / 1024 ** 3:.1f}")
+            )
+
+    def _extract_firmware_ncas(self, file_paths, extract_dir, adv, pct_start, pct_span):
+        os.makedirs(extract_dir, exist_ok=True)
+        grouped = {}
+        for path in file_paths:
+            if not path.lower().endswith(".nca"):
+                continue
+            norm = os.path.normcase(os.path.abspath(path))
+            tid = self.nca_meta.get(norm, "")
+            if not tid and self.core is not None:
+                hdr_info = self.core.inspect_nca_header(path)
+                if hdr_info and hdr_info.get("program_id"):
+                    tid = hdr_info["program_id"]
+            if not tid:
+                tid = os.path.basename(path).split(".", 1)[0][:16].lower()
+            grouped.setdefault(tid, []).append(path)
+
+        total_ncas = sum(len(paths) for paths in grouped.values())
+        if total_ncas == 0:
+            return 0, 0, []
+
+        workers = max(1, self.pack_workers)
+        self.log_adv("\n==================================================", raw=True)
+        self.log_adv(self.T("log_adv_banner_extract"), raw=True)
+        self.log_adv("==================================================", raw=True)
+        self.log_adv(self.T("log_nx_extract_start").format(total_ncas, len(grouped), workers))
+
+        if not adv:
+            self.log("")
+            self.update_text_progress(0, total_ncas, self.T("log_extracting_nx"), is_first=True)
+
+        progress_lock = threading.Lock()
+        done_ncas = 0
+        total_files_extracted = 0
+        failures = []
+
+        extract_err_msg = bool(self.config.get("nx_extract_error_message", False))
+
+        def _extract_title_group(tid, nca_list):
+            nonlocal done_ncas, total_files_extracted
+            if tid == "0100000000000801" and not extract_err_msg:
+                with progress_lock:
+                    done_ncas += len(nca_list)
+                    cur_done = done_ncas
+                    if not adv:
+                        self.update_text_progress(cur_done, total_ncas, self.T("log_extracting_nx"))
+                    self._emit_progress_throttled(
+                        pct_start + int((cur_done / total_ncas) * pct_span), 100
+                    )
+                self.log_adv(self.T("log_nx_extract_skipped_errmsg"))
+                return []
+
+            known_name = get_title_name("NX", tid)
+            if known_name:
+                folder_name = sanitize_nx_folder_name(f"{known_name} [{tid}]", fallback=tid)
+            else:
+                folder_name = sanitize_nx_folder_name(tid, fallback="unknown")
+            title_dir = os.path.join(extract_dir, folder_name)
+            os.makedirs(title_dir, exist_ok=True)
+
+            if tid == "0100000000000801":
+                self.log_adv(self.T("log_nx_extract_slow_title").format(folder_name))
+
+            detected_dynamic = ""
+            group_files = 0
+            group_failures = []
+            nca_timeout = 1800 if tid == "0100000000000801" else None
+
+            ordered_ncas = sorted(
+                nca_list,
+                key=lambda p: (1 if p.lower().endswith(".cnmt.nca") else 0, os.path.basename(p)),
+            )
+
+            for nca_path in ordered_ncas:
+                if not self.is_running:
+                    raise RuntimeError("STOPPED")
+                ok, count, dyn_name, _, err_msg = self.core.extract_nca(
+                    nca_path,
+                    title_dir,
+                    register_proc=self._register_proc,
+                    unregister_proc=self._unregister_proc,
+                    is_running_cb=lambda: self.is_running,
+                    timeout=nca_timeout,
+                )
+                if dyn_name and not detected_dynamic:
+                    detected_dynamic = dyn_name
+                if ok:
+                    group_files += count
+                else:
+                    group_failures.append((os.path.basename(nca_path), err_msg))
+
+                with progress_lock:
+                    done_ncas += 1
+                    total_files_extracted += count
+                    cur_done = done_ncas
+                    if not adv:
+                        self.update_text_progress(cur_done, total_ncas, self.T("log_extracting_nx"))
+                    self._emit_progress_throttled(
+                        pct_start + int((cur_done / total_ncas) * pct_span), 100
+                    )
+
+            final_folder = folder_name
+            if not known_name and detected_dynamic:
+                renamed_name = sanitize_nx_folder_name(f"{detected_dynamic} [{tid}]", fallback=folder_name)
+                renamed_dir = os.path.join(extract_dir, renamed_name)
+                if renamed_dir != title_dir and not os.path.exists(renamed_dir):
+                    try:
+                        os.replace(title_dir, renamed_dir)
+                        final_folder = renamed_name
+                    except OSError:
+                        pass
+
+            self.log_adv(self.T("log_nx_extract_item").format(final_folder, len(ordered_ncas), group_files))
+            return group_failures
+
+        ordered_groups = sorted(
+            grouped.items(),
+            key=lambda kv: (0 if kv[0] == "0100000000000801" else 1, kv[0]),
+        )
+        ex = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+        self._active_executor = ex
+        try:
+            futures = [
+                ex.submit(_extract_title_group, tid, nca_list)
+                for tid, nca_list in ordered_groups
+            ]
+            try:
+                for fut in concurrent.futures.as_completed(futures):
+                    if not self.is_running:
+                        for f_item in futures:
+                            f_item.cancel()
+                        raise RuntimeError("STOPPED")
+                    group_errs = fut.result()
+                    if group_errs:
+                        failures.extend(group_errs)
+            except Exception:
+                for f_item in futures:
+                    f_item.cancel()
+                raise
+        finally:
+            self._active_executor = None
+            ex.shutdown(wait=True, cancel_futures=True)
+
+        return len(grouped), total_files_extracted, failures
+
+    def _remove_outputs(self, outputs):
+        for path in outputs:
+            try:
+                if os.path.isdir(path):
+                    shutil.rmtree(path, ignore_errors=True)
+                elif os.path.exists(path):
+                    os.remove(path)
+            except OSError:
+                pass
+
     def run(self):
         work_dir = ""
+        outputs = []
         try:
             adv = self.config.get("advanced_logs", False)
             self._verify_sandbox_persistence()
@@ -607,10 +820,11 @@ class DownloaderWorker(QThread, WorkerOperations):
                 )
             )
 
-            cfg_hactool = self.config.get("hactool", "NOT SET")
+            not_set = self.T("lbl_not_set")
+            cfg_hactool = self.config.get("hactool") or not_set
             self.log_adv(self.T("log_env_hactool").format(cfg_hactool))
 
-            if cfg_hactool and os.path.isfile(cfg_hactool):
+            if cfg_hactool and cfg_hactool != not_set and os.path.isfile(cfg_hactool):
                 if sys.platform != "win32":
                     try:
                         st = os.stat(cfg_hactool)
@@ -619,10 +833,10 @@ class DownloaderWorker(QThread, WorkerOperations):
                     except Exception:
                         pass
 
-            cfg_keys = self.config.get("prod_keys", "NOT SET")
+            cfg_keys = self.config.get("prod_keys") or not_set
             self.log_adv(self.T("log_env_keys").format(cfg_keys))
-            self.log_adv(self.T("log_env_prodinfo").format(self.config.get("prodinfo", "NOT SET")))
-            self.log_adv(self.T("log_env_outdir").format(self.config.get("output_dir", "NOT SET")))
+            self.log_adv(self.T("log_env_prodinfo").format(self.config.get("prodinfo") or not_set))
+            self.log_adv(self.T("log_env_outdir").format(self.config.get("output_dir") or not_set))
 
             self.aria2c_enabled = (
                 self.use_aria2c
@@ -637,6 +851,23 @@ class DownloaderWorker(QThread, WorkerOperations):
                 except OSError:
                     pass
 
+            if self.use_aria2c and not self.aria2c_enabled:
+                self.log(self.T("log_aria_missing"))
+
+            if self.aria2c_enabled:
+                try:
+                    subprocess.run(
+                        [self.aria2c_path, "--version"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=15,
+                        check=True,
+                        **({"creationflags": 0x08000000} if sys.platform == "win32" else {}),
+                    )
+                except (OSError, subprocess.SubprocessError) as aria_err:
+                    self.aria2c_enabled = False
+                    self.log(self.T("log_aria_unusable").format(aria_err))
+
             engine_desc = (
                 self.T("log_env_engine_aria").format(self.aria2c_path)
                 if self.aria2c_enabled
@@ -644,6 +875,11 @@ class DownloaderWorker(QThread, WorkerOperations):
             )
             self.log_adv(self.T("log_env_dl_engine").format(engine_desc))
             self.log_adv(self.T("log_adv_sandbox_ok").format(self.keys_dir))
+            self.log_adv(
+                self.T("log_nx_pool_config").format(
+                    self.dl_workers, self.vr_workers, self.pack_workers
+                )
+            )
 
             self.log_adv("\n==================================================", raw=True)
             self.log_adv(self.T("log_adv_banner_crypto"), raw=True)
@@ -709,7 +945,7 @@ class DownloaderWorker(QThread, WorkerOperations):
                     except Exception:
                         pass
 
-            bis_status = "OK (32 B)" if (bis_key_00 and len(bis_key_00) == 32) else "MISSING"
+            bis_status = self.T("lbl_status_ok_32b") if (bis_key_00 and len(bis_key_00) == 32) else self.T("lbl_status_missing")
             self.log_adv(
                 self.T("log_adv_keys_loaded").format(
                     bis_status, len(ssl_rsa_keks), total_parsed_keys
@@ -743,7 +979,7 @@ class DownloaderWorker(QThread, WorkerOperations):
                     sec_slice = encrypted_data[sec_idx * 0x4000 : (sec_idx + 1) * 0x4000]
                     if len(sec_slice) < 16:
                         break
-                    tweak = sec_idx.to_bytes(16, "little")
+                    tweak = sec_idx.to_bytes(16, "big")
                     cipher = Cipher(
                         algorithms.AES(bis_key_00), modes.XTS(tweak), backend=backend
                     )
@@ -756,11 +992,11 @@ class DownloaderWorker(QThread, WorkerOperations):
                 raise ValueError(self.T("err_nx_prodinfo_decrypt"))
 
             device_id_bytes = decrypted_data[0x2B56 : 0x2B56 + 0x10]
-            self.device_id = device_id_bytes.decode("utf-8", errors="ignore").strip("\x00")
+            self.device_id = device_id_bytes.decode("utf-8", errors="ignore").strip("\x00").lower()
 
             def _cal0_log_bridge(stage, args):
                 if stage == "cert_der":
-                    self.log_adv(self.T("log_adv_cert_der").format(*args))
+                    self.log_adv(self.T("log_adv_cert_der").format(args[0], args[1]))
                 elif stage == "rsa_recover":
                     self.log_adv(self.T("log_adv_rsa_recover"))
                 elif stage == "cal0_hash_warn":
@@ -773,39 +1009,37 @@ class DownloaderWorker(QThread, WorkerOperations):
             )
 
             self._verify_sandbox_persistence()
-            _write_bytes_fast(self.req_cert_crt, cert_pem)
-            _write_bytes_fast(self.req_cert_key, key_pem)
-
-            if sys.platform != "win32":
-                try:
-                    os.chmod(self.req_cert_key, 0o600)
-                except OSError:
-                    pass
-
-            if not (
-                os.path.exists(self.req_cert_crt)
-                and os.path.getsize(self.req_cert_crt) > 0
-                and os.path.exists(self.req_cert_key)
-                and os.path.getsize(self.req_cert_key) > 0
-            ):
-                raise RuntimeError(self.T("err_nx_temp_cert_fail"))
+            self._client_identity = (cert_pem, key_pem)
+            try:
+                self._mount_adapter(self._client_context(True))
+                if self.aria2c_enabled:
+                    restrict_to_current_user(self.keys_dir)
+                    if sys.platform == "win32":
+                        self._key_store_cleanup = (cert_pem, key_store_files())
+                        write_private_file(self.req_cert_p12, pkcs12_bundle(cert_pem, key_pem))
+                    else:
+                        write_private_file(self.req_cert_crt, cert_pem)
+                        write_private_file(self.req_cert_key, key_pem)
+                        if sys.platform.startswith("linux"):
+                            write_private_file(self.req_ca_pem, NINTENDO_CDN_CA.encode("utf-8"))
+            except (OSError, ValueError) as identity_error:
+                raise RuntimeError(self.T("err_nx_temp_cert_fail")) from identity_error
 
             self.log_adv(
                 self.T("log_adv_tls_ready").format(len(cert_pem), len(key_pem))
             )
 
-            self.http_session.cert = (self.req_cert_crt, self.req_cert_key)
-            self.http_session.verify = False
+            if net_security.verification_disabled():
+                self._disable_tls_verification()
 
-            fw_ua_ver = self.version if self.version else "23.0.1"
             self.user_agent = (
-                f"NintendoSDK Firmware for NX {fw_ua_ver}-1.0 (platform:NX;"
+                f"NintendoSDK Firmware/{NX_USER_AGENT_VERSION} (platform:NX;"
                 f" did:{self.device_id}; eid:{self.env})"
             )
+            self._emit_privacy_status_banner()
             self.log_adv(
                 self.T("log_env_ident").format(self.device_id, self.env, self.user_agent)
             )
-            self._emit_privacy_status_banner()
 
             self.core = SwitchCore(
                 self.config,
@@ -838,9 +1072,20 @@ class DownloaderWorker(QThread, WorkerOperations):
                 )
             else:
                 ver_string_simple = self.version
-                parts = list(map(int, self.version.split(".")))
+                try:
+                    parts = [int(p) for p in self.version.split(".")]
+                except ValueError:
+                    raise ValueError(self.T("err_nx_version_invalid").format(self.version))
                 if len(parts) == 3:
                     parts.append(0)
+                if (
+                    len(parts) != 4
+                    or not (0 <= parts[0] <= 63)
+                    or not (0 <= parts[1] <= 63)
+                    or not (0 <= parts[2] <= 15)
+                    or not (0 <= parts[3] <= 65535)
+                ):
+                    raise ValueError(self.T("err_nx_version_invalid").format(self.version))
                 ver_raw = (
                     (parts[0] << 26)
                     | (parts[1] << 20)
@@ -855,21 +1100,26 @@ class DownloaderWorker(QThread, WorkerOperations):
                 self.config["output_dir"], f"Firmware {ver_string_simple}"
             )
             out_zip = f"{work_dir}.zip"
+            nx_extract = bool(self.config.get("nx_extract", False))
+            extract_dir = os.path.join(
+                self.config["output_dir"], f"Extracted_Firmware {ver_string_simple}"
+            )
 
-            if os.path.exists(work_dir) or os.path.exists(out_zip):
+            previous = [work_dir, out_zip]
+            if self.config.get("build_nsp", False):
+                previous.append(f"{work_dir}.nsp")
+            if nx_extract:
+                previous.append(extract_dir)
+            previous = [path for path in previous if os.path.exists(path)]
+            if previous:
+                if not self.prompt_overwrite(ver_string_simple):
+                    self.log(f"\n[!] {self.T('log_action_cancelled')}")
+                    self.finished_signal.emit(False, "CANCELLED")
+                    return
+                self._remove_outputs(previous)
                 self.log(self.T("log_auto_delete"))
-                if os.path.exists(work_dir):
-                    try:
-                        shutil.rmtree(work_dir, ignore_errors=True)
-                    except Exception:
-                        pass
-                if os.path.exists(out_zip):
-                    try:
-                        os.remove(out_zip)
-                    except Exception:
-                        pass
-                time.sleep(0.05)
 
+            outputs = [work_dir, out_zip]
             self.raw_dir = work_dir
             os.makedirs(self.raw_dir, exist_ok=True)
 
@@ -922,10 +1172,18 @@ class DownloaderWorker(QThread, WorkerOperations):
                 reverse=True,
             )
 
+            if adv:
+                self.log_adv(
+                    self.T("log_nx_cnmt_summary").format(
+                        ver_string_simple, ver_raw, "SystemUpdate", len(self.update_dls)
+                    )
+                )
+
             self.log_adv("\n==================================================", raw=True)
             self.log_adv(self.T("log_adv_banner_dl"), raw=True)
             self.log_adv("==================================================", raw=True)
 
+            self._check_disk_space()
             self.dlfiles(self.update_dls)
 
             if not self.is_running:
@@ -937,7 +1195,7 @@ class DownloaderWorker(QThread, WorkerOperations):
 
             total_val = len(self.expected_hashes)
             val_completed = 0
-            verify_workers = min(8, max(4, os.cpu_count() or 4))
+            verify_workers = self.vr_workers
 
             self.log_adv(
                 self.T("log_verify_crypto").format(total_val, verify_workers)
@@ -949,52 +1207,59 @@ class DownloaderWorker(QThread, WorkerOperations):
                     0, total_val, self.T("log_verifying_files"), is_first=True
                 )
 
-            with concurrent.futures.ThreadPoolExecutor(
-                max_workers=verify_workers
-            ) as ex:
+            ex = concurrent.futures.ThreadPoolExecutor(max_workers=verify_workers)
+            self._active_executor = ex
+            try:
                 futures = [
                     ex.submit(self._verify_single_file, p, eh)
                     for p, eh in self.expected_hashes.items()
                 ]
+                try:
+                    for f in concurrent.futures.as_completed(futures):
+                        if not self.is_running:
+                            for fut in futures:
+                                fut.cancel()
+                            raise RuntimeError("STOPPED")
 
-                for f in concurrent.futures.as_completed(futures):
-                    if not self.is_running:
-                        for fut in futures:
-                            fut.cancel()
-                        raise RuntimeError("STOPPED")
+                        path, computed_hash, expected_hash = f.result()
 
-                    path, computed_hash, expected_hash = f.result()
-
-                    if computed_hash != expected_hash.lower():
-                        self.log_adv(
-                            self.T("log_hash_failed").format(
-                                os.path.basename(path), expected_hash.lower(), computed_hash
+                        if computed_hash != expected_hash.lower():
+                            self.log_adv(
+                                self.T("log_hash_failed").format(
+                                    os.path.basename(path), expected_hash.lower(), computed_hash
+                                )
                             )
-                        )
-                        raise RuntimeError(
-                            self.T("err_hash_corrupt").format(os.path.basename(path))
-                        )
-                    else:
-                        fsize = os.path.getsize(path) if os.path.exists(path) else 0
-                        exp_sz = self.expected_sizes.get(path, 0)
-                        if exp_sz > 0 and fsize != exp_sz:
                             raise RuntimeError(
                                 self.T("err_hash_corrupt").format(os.path.basename(path))
                             )
-                        self.log_adv(
-                            self.T("log_hash_match").format(
-                                os.path.basename(path), fsize, computed_hash[:16]
+                        else:
+                            fsize = os.path.getsize(path) if os.path.exists(path) else 0
+                            exp_sz = self.expected_sizes.get(path, 0)
+                            if exp_sz > 0 and fsize != exp_sz:
+                                raise RuntimeError(
+                                    self.T("err_hash_corrupt").format(os.path.basename(path))
+                                )
+                            self.log_adv(
+                                self.T("log_hash_match").format(
+                                    os.path.basename(path), fsize, computed_hash[:16]
+                                )
                             )
-                        )
 
-                    val_completed += 1
-                    if not adv:
-                        self.update_text_progress(
-                            val_completed, total_val, self.T("log_verifying_files")
+                        val_completed += 1
+                        if not adv:
+                            self.update_text_progress(
+                                val_completed, total_val, self.T("log_verifying_files")
+                            )
+                        self._emit_progress_throttled(
+                            80 + int((val_completed / total_val) * 10), 100
                         )
-                    self._emit_progress_throttled(
-                        80 + int((val_completed / total_val) * 10), 100
-                    )
+                except Exception:
+                    for fut in futures:
+                        fut.cancel()
+                    raise
+            finally:
+                self._active_executor = None
+                ex.shutdown(wait=True, cancel_futures=True)
 
             if not self.is_running:
                 raise RuntimeError("STOPPED")
@@ -1036,7 +1301,15 @@ class DownloaderWorker(QThread, WorkerOperations):
                     0, total_files, self.T("log_compressing_zip"), is_first=True
                 )
 
-            build_nsp = self.config.get("build_nsp", False)
+            build_nsp = bool(self.config.get("build_nsp", False))
+            if build_nsp and nx_extract:
+                zip_span, nsp_start, nsp_span, ext_start, ext_span = 3, 93, 2, 95, 5
+            elif build_nsp:
+                zip_span, nsp_start, nsp_span, ext_start, ext_span = 5, 95, 5, 100, 0
+            elif nx_extract:
+                zip_span, nsp_start, nsp_span, ext_start, ext_span = 4, 94, 0, 94, 6
+            else:
+                zip_span, nsp_start, nsp_span, ext_start, ext_span = 10, 100, 0, 100, 0
 
             with ZipFile(out_zip, "w", compression=ZIP_STORED) as zf:
                 for i, full in enumerate(file_paths, 1):
@@ -1056,10 +1329,10 @@ class DownloaderWorker(QThread, WorkerOperations):
                     zinfo.external_attr = 0
                     zinfo.compress_type = ZIP_STORED
 
-                    with open(full, "rb") as src:
-                        raw_bytes = src.read()
-                        crc_hex = f"{binascii.crc32(raw_bytes) & 0xFFFFFFFF:08X}"
-                        zf.writestr(zinfo, raw_bytes)
+                    with open(full, "rb") as src, zf.open(zinfo, "w") as dest:
+                        shutil.copyfileobj(src, dest, length=4 * 1024 * 1024)
+
+                    crc_hex = f"{zinfo.CRC & 0xFFFFFFFF:08X}"
 
                     self.log_adv(
                         self.T("log_zip_file").format(rel, zinfo.file_size, crc_hex)
@@ -1069,17 +1342,13 @@ class DownloaderWorker(QThread, WorkerOperations):
                         self.update_text_progress(
                             i, total_files, self.T("log_compressing_zip")
                         )
-                    if build_nsp:
-                        self._emit_progress_throttled(
-                            90 + int((i / total_files) * 5), 100
-                        )
-                    else:
-                        self._emit_progress_throttled(
-                            90 + int((i / total_files) * 10), 100
-                        )
+                    self._emit_progress_throttled(
+                        90 + int((i / total_files) * zip_span), 100
+                    )
 
             if build_nsp:
                 out_nsp = f"{work_dir}.nsp"
+                outputs.append(out_nsp)
                 self.log_adv(self.T("log_building_nsp"))
 
                 if not adv:
@@ -1096,6 +1365,8 @@ class DownloaderWorker(QThread, WorkerOperations):
                         os.remove(out_nsp)
 
                     def _nsp_progress_cb(current, total):
+                        if not self.is_running:
+                            raise RuntimeError("STOPPED")
                         if not adv:
                             self.update_text_progress(
                                 current,
@@ -1103,7 +1374,7 @@ class DownloaderWorker(QThread, WorkerOperations):
                                 self.T("log_building_nsp"),
                             )
                         self._emit_progress_throttled(
-                            95 + int((current / total) * 5), 100
+                            nsp_start + int((current / total) * nsp_span), 100
                         )
 
                     repacker = NSPRepacker(
@@ -1112,6 +1383,7 @@ class DownloaderWorker(QThread, WorkerOperations):
                         log_callback=lambda m: self.log_adv(m) if adv else None,
                         progress_callback=_nsp_progress_cb,
                         tr_callback=self.T,
+                        expected_hashes=self.expected_hashes,
                     )
                     repacker.repack()
 
@@ -1136,10 +1408,71 @@ class DownloaderWorker(QThread, WorkerOperations):
                             self.T("log_nsp_sha256").format(nsp_sha256)
                         )
                     else:
+                        if os.path.exists(out_nsp):
+                            try:
+                                os.remove(out_nsp)
+                            except OSError:
+                                pass
                         self.log(self.T("log_nsp_failed"))
 
-                except Exception:
+                except Exception as nsp_err:
+                    if not self.is_running:
+                        raise RuntimeError("STOPPED")
+                    if os.path.exists(out_nsp):
+                        try:
+                            os.remove(out_nsp)
+                        except OSError:
+                            pass
                     self.log(self.T("log_nsp_failed"))
+                    self.log(self.T("log_fail_detail").format(nsp_err))
+
+            extracted_summary = None
+            self.extraction_warning = None
+            if nx_extract:
+                try:
+                    keys_ok, _, _ = self.core.check_extraction_keys(file_paths)
+                    if not keys_ok:
+                        shutil.rmtree(extract_dir, ignore_errors=True)
+                        self.extraction_warning = self.T("msg_nx_extract_keys_outdated")
+                        self.log(f"\n[!] {self.extraction_warning}")
+                    else:
+                        ext_titles, ext_files, ext_failures = self._extract_firmware_ncas(
+                            file_paths, extract_dir, adv, ext_start, ext_span
+                        )
+                        valid_dirs, verified_files, _verified_bytes = self.core.verify_extracted_tree(extract_dir)
+                        has_key_fail = any(
+                            self.core.is_key_error_text(err_msg)
+                            for _, err_msg in (ext_failures or [])
+                        )
+                        if has_key_fail:
+                            shutil.rmtree(extract_dir, ignore_errors=True)
+                            self.extraction_warning = self.T("msg_nx_extract_keys_outdated")
+                            self.log(f"\n[!] {self.extraction_warning}")
+                        elif ext_failures or valid_dirs == 0 or verified_files == 0:
+                            if ext_failures:
+                                self.log(self.T("warn_nx_extract_failures").format(len(ext_failures)))
+                            shutil.rmtree(extract_dir, ignore_errors=True)
+                            self.extraction_warning = self.T("msg_extract_verify_failed")
+                            self.log(f"\n[!] {self.extraction_warning}")
+                        else:
+                            outputs.append(extract_dir)
+                            self.log_adv(
+                                self.T("log_extract_verified").format(valid_dirs, verified_files)
+                            )
+                            extracted_summary = (
+                                os.path.basename(extract_dir),
+                                valid_dirs,
+                                verified_files,
+                            )
+                except Exception as ext_err:
+                    shutil.rmtree(extract_dir, ignore_errors=True)
+                    if str(ext_err) == "STOPPED" or not self.is_running:
+                        raise RuntimeError("STOPPED")
+                    if self.core.is_key_error_text(ext_err):
+                        self.extraction_warning = self.T("msg_nx_extract_keys_outdated")
+                    else:
+                        self.extraction_warning = self.T("msg_extract_failed_generic").format(ext_err)
+                    self.log(f"\n[!] {self.extraction_warning}")
 
             shutil.rmtree(self.raw_dir, ignore_errors=True)
 
@@ -1158,6 +1491,9 @@ class DownloaderWorker(QThread, WorkerOperations):
                         h_sha256.update(chunk)
                 zip_sha256 = h_sha256.hexdigest()
 
+            if not self.is_running:
+                raise RuntimeError("STOPPED")
+
             elapsed_time = time.time() - self.start_time
 
             self.log("\n==================================================")
@@ -1169,6 +1505,9 @@ class DownloaderWorker(QThread, WorkerOperations):
             self.log(self.T("log_time_elapsed").format(f"{elapsed_time:.2f}"))
             self.log(self.T("log_archive_created").format(os.path.basename(out_zip)))
             self.log(self.T("log_zip_sha256").format(zip_sha256))
+            if extracted_summary is not None:
+                ext_dir_name, ext_titles, ext_files = extracted_summary
+                self.log(self.T("log_nx_extracted_done").format(ext_dir_name, ext_titles, ext_files))
             self.log("")
             self.log(self.T("log_all_verified"))
             self.log(self.T("log_ready_offline"))
@@ -1179,15 +1518,13 @@ class DownloaderWorker(QThread, WorkerOperations):
         except Exception as e:
             error_str = str(e)
 
-            if error_str == "STOPPED":
-                if work_dir and os.path.exists(work_dir):
-                    try:
-                        shutil.rmtree(work_dir, ignore_errors=True)
-                    except Exception:
-                        pass
+            if error_str == "STOPPED" or not self.is_running:
+                self._remove_outputs(outputs)
 
                 self.log("\n==================================================")
                 self.log(self.T("log_cancelled"))
+                if outputs:
+                    self.log(self.T("log_purge_success"))
                 self.log("==================================================")
                 self.finished_signal.emit(False, "STOPPED")
                 return
@@ -1201,8 +1538,6 @@ class DownloaderWorker(QThread, WorkerOperations):
                 reason_label = self.T("log_reason")
                 self.log(f" {reason_label} {reason}")
             else:
-                self.log(self.T("log_fatal_suspend"))
-                self.log("")
                 self.log(self.T("log_fail_cause").format(type(e).__name__))
                 self.log(self.T("log_fail_detail").format(error_str))
                 if self.config.get("advanced_logs", False):
@@ -1213,25 +1548,36 @@ class DownloaderWorker(QThread, WorkerOperations):
             self.log(self.T("log_purge_success"))
             self.log("==================================================")
 
-            try:
-                if work_dir and os.path.exists(work_dir):
-                    shutil.rmtree(work_dir, ignore_errors=True)
-            except Exception:
-                pass
+            self._remove_outputs(outputs)
 
             self.finished_signal.emit(False, error_str)
 
         finally:
-            self.http_session.close()
-            if os.path.exists(self.keys_dir):
-                try:
-                    shutil.rmtree(self.keys_dir, ignore_errors=True)
+            try:
+                had_keys = os.path.exists(self.keys_dir)
+                survivors = shred_folder(self.keys_dir) if had_keys else []
+                if self._key_store_cleanup:
+                    survivors += remove_key_store_copies(*self._key_store_cleanup)
+                    self._key_store_cleanup = None
+                for path in survivors:
+                    self.log(self.T("log_nx_key_cleanup_fail").format(path))
+                if had_keys and not survivors:
                     self.log_adv(self.T("log_adv_cleanup_sandbox"))
-                except Exception:
-                    pass
+                self._emit_privacy_end_banner()
+            finally:
+                self._client_identity = None
+                self.http_session.close()
 
     def stop(self):
         self.is_running = False
+        self._overwrite_event.set()
+        self._aborter.abort()
+        ex = self._active_executor
+        if ex is not None:
+            try:
+                ex.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
         self._dl_lock.acquire()
         try:
             procs = list(getattr(self, "_active_procs", []))

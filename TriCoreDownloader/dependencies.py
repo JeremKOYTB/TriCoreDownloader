@@ -2,83 +2,44 @@ import sys
 import os
 import site
 import subprocess
-import locale
 import platform
 import importlib
 import importlib.util
 
-_FALLBACK_STRINGS = {
-    "FR": {
-        "dep_title": "DÉPENDANCES MANQUANTES",
-        "dep_modules": "Modules requis manquants : {}",
-        "dep_prompt": "Voulez-vous les installer automatiquement ? (O/n) :",
-        "dep_cancel": "Installation annulée.",
-        "dep_installing": "Installation des dépendances en cours...",
-        "dep_success": "Toutes les dépendances ont été installées avec succès.",
-        "dep_fail_title": "ÉCHEC DE L'INSTALLATION",
-        "dep_fail_msg": "Impossible d'installer automatiquement : {}",
-        "dep_pause": "Appuyez sur Entrée pour quitter...",
-    },
-    "EN": {
-        "dep_title": "MISSING DEPENDENCIES",
-        "dep_modules": "Missing required modules: {}",
-        "dep_prompt": "Do you want to install them automatically? (Y/n):",
-        "dep_cancel": "Installation cancelled.",
-        "dep_installing": "Installing dependencies...",
-        "dep_success": "All dependencies have been installed successfully.",
-        "dep_fail_title": "INSTALLATION FAILED",
-        "dep_fail_msg": "Could not automatically install: {}",
-        "dep_pause": "Press Enter to exit...",
-    },
+REQUIREMENTS: dict[str, str] = {
+    "PyQt6": "PyQt6>=6.9.0",
+    "requests": "requests>=2.34.2",
+    "urllib3": "urllib3>=2.8.0",
+    "certifi": "certifi>=2026.11.20",
+    "cryptography": "cryptography>=51.0.1",
+    "pyctr": "pyctr>=0.7.6",
+    "darkdetect": "darkdetect>=0.8.0",
 }
 
-_LOCALE_CACHE = {}
+_LOCALE_CACHE: dict[str, dict[str, str]] = {}
 
 
-def _T(key, lang="EN"):
-    lang_up = "FR" if str(lang).upper().startswith("FR") else "EN"
+def _T(key: str, lang: str = "EN") -> str:
+    lang_up = str(lang).upper()
     if lang_up not in _LOCALE_CACHE:
         try:
-            from .Languages.locales import STRINGS
-            _LOCALE_CACHE[lang_up] = STRINGS.get(lang_up, STRINGS.get(lang_up.lower(), STRINGS.get("EN", {})))
+            from .Languages.locales import get_locale_dict
+            _LOCALE_CACHE[lang_up] = get_locale_dict(lang_up)
         except Exception:
             _LOCALE_CACHE[lang_up] = {}
 
-    val = _LOCALE_CACHE[lang_up].get(key)
-    if val and val != key:
-        return val
-    return _FALLBACK_STRINGS.get(lang_up, _FALLBACK_STRINGS["EN"]).get(key, key)
+    return _LOCALE_CACHE[lang_up].get(key, key)
 
 
-def get_language():
+def get_language() -> str:
     try:
-        if sys.platform == "darwin":
-            out = subprocess.check_output(
-                ["defaults", "read", "-g", "AppleLanguages"],
-                text=True,
-                timeout=1,
-                stderr=subprocess.DEVNULL,
-            )
-            for line in out.splitlines():
-                clean = line.strip().strip('",();')
-                if clean:
-                    return "FR" if clean[:2].lower() == "fr" else "EN"
-        elif os.name == "nt":
-            import ctypes
-            lang_id = ctypes.windll.kernel32.GetUserDefaultUILanguage()
-            sys_lang_raw = locale.windows_locale.get(lang_id, "")
-            return "FR" if sys_lang_raw.lower().startswith("fr") else "EN"
-        else:
-            lang, _ = locale.getlocale()
-            if not lang or lang == "C":
-                lang = os.environ.get("LC_ALL") or os.environ.get("LANG") or ""
-            return "FR" if lang.lower().startswith("fr") else "EN"
+        from .Languages.locales import detect_system_language
+        return detect_system_language()
     except Exception:
         return "EN"
-    return "EN"
 
 
-def _in_virtualenv():
+def _in_virtualenv() -> bool:
     return (
         hasattr(sys, "real_prefix")
         or (hasattr(sys, "base_prefix") and sys.base_prefix != sys.prefix)
@@ -86,7 +47,9 @@ def _in_virtualenv():
     )
 
 
-def _refresh_import_environment():
+def _refresh_import_environment() -> None:
+    for name in [m for m in sys.modules if m == "PyQt6" or m.startswith("PyQt6.")]:
+        del sys.modules[name]
     importlib.invalidate_caches()
     candidate_Raw = []
     try:
@@ -108,12 +71,6 @@ def _refresh_import_environment():
 
     importlib.invalidate_caches()
 
-    try:
-        if "netifaces" not in sys.modules:
-            import netifaces2 as netifaces
-            sys.modules["netifaces"] = netifaces
-    except Exception:
-        pass
 
 
 def pause_exit(code=1, lang="EN"):
@@ -125,79 +82,100 @@ def pause_exit(code=1, lang="EN"):
     sys.exit(code)
 
 
-def _check_module_spec(pip_name, import_name):
-    if pip_name == "netifaces2":
-        return bool(
-            importlib.util.find_spec("netifaces") is not None
-            or importlib.util.find_spec("netifaces2") is not None
-        )
-    return importlib.util.find_spec(import_name) is not None
+IMPORT_PROBES = {"PyQt6": "PyQt6.QtWidgets"}
 
 
-def _ensure_pip_available():
+def _check_module_spec(import_name: str) -> bool:
+    return importlib.util.find_spec(IMPORT_PROBES.get(import_name, import_name)) is not None
+
+
+def _pip_env(in_venv: bool) -> dict[str, str]:
+    env = os.environ.copy()
+    if in_venv or sys.platform == "win32":
+        env["PYTHONNOUSERSITE"] = "1"
+    return env
+
+
+def _is_pip_healthy(env: dict[str, str]) -> bool:
     try:
+        probe = (
+            "import pip, sys, pip._vendor.distlib.resources as r; "
+            "assert (sys.platform != 'win32') or (r.finder('pip._vendor.distlib').find('t64.exe') is not None)"
+        )
         res = subprocess.run(
-            [sys.executable, "-m", "pip", "--version"],
+            [sys.executable, "-c", probe],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-        )
-        if res.returncode == 0:
-            return True
-    except Exception:
-        pass
-
-    try:
-        subprocess.run(
-            [sys.executable, "-m", "ensurepip", "--upgrade"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-    except Exception:
-        pass
-
-    try:
-        res = subprocess.run(
-            [sys.executable, "-m", "pip", "--version"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            env=env,
         )
         return res.returncode == 0
     except Exception:
         return False
 
 
-def check_dependencies(auto_install=False):
+def _ensure_pip_available() -> bool:
+    env = _pip_env(_in_virtualenv())
+    if _is_pip_healthy(env):
+        return True
+
+    try:
+        subprocess.run(
+            [sys.executable, "-m", "ensurepip", "--upgrade", "--default-pip"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            env=env,
+        )
+    except Exception:
+        pass
+
+    if _is_pip_healthy(env):
+        return True
+
+    try:
+        import tempfile
+        import urllib.request
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            script = os.path.join(tmp, "get-pip.py")
+            with urllib.request.urlopen("https://bootstrap.pypa.io/get-pip.py", timeout=20) as resp:
+                with open(script, "wb") as fh:
+                    fh.write(resp.read())
+            subprocess.run(
+                [sys.executable, script, "--force-reinstall", "--no-warn-script-location", "--disable-pip-version-check"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                env=env,
+            )
+    except Exception:
+        pass
+
+    return _is_pip_healthy(env)
+
+
+def check_dependencies(auto_install: bool = False) -> None:
     if getattr(sys, "frozen", False):
         return
 
-    packages = {
-        "PyQt6": "PyQt6",
-        "requests": "requests",
-        "urllib3": "urllib3",
-        "certifi": "certifi",
-        "cryptography": "cryptography",
-        "netifaces2": "netifaces",
-        "pyctr": "pyctr",
-        "anynet": "anynet",
-        "py7zr": "py7zr",
-        "darkdetect": "darkdetect",
-    }
-
     missing = []
 
-    for pip_name, import_name in packages.items():
+    for import_name, requirement in REQUIREMENTS.items():
         try:
-            if not _check_module_spec(pip_name, import_name):
-                missing.append(pip_name)
+            if not _check_module_spec(import_name):
+                missing.append(requirement)
         except Exception:
             try:
-                __import__(import_name)
+                __import__(IMPORT_PROBES.get(import_name, import_name))
             except ImportError:
-                missing.append(pip_name)
+                missing.append(requirement)
 
     if not missing:
         return
+
+    damaged = [
+        requirement for name, requirement in REQUIREMENTS.items()
+        if name in IMPORT_PROBES and requirement in missing and importlib.util.find_spec(name) is not None
+    ]
 
     prev_stdout = sys.stdout
     if sys.__stdout__ is not None:
@@ -205,7 +183,7 @@ def check_dependencies(auto_install=False):
 
     try:
         lang = get_language()
-        missing_str = ", ".join(missing)
+        missing_str = " ".join(missing)
         is_interactive = bool(sys.stdin and sys.stdin.isatty())
 
         if not auto_install and is_interactive:
@@ -226,7 +204,19 @@ def check_dependencies(auto_install=False):
 
         print(f"\n{_T('dep_installing', lang)}")
 
-        _ensure_pip_available()
+        pip_ok = _ensure_pip_available()
+        in_venv = _in_virtualenv()
+        pip_env = _pip_env(in_venv)
+
+        if not pip_ok:
+            if is_interactive:
+                print("\n" + "=" * 50)
+                print(f"{_T('dep_fail_title', lang):^50}")
+                print("=" * 50)
+                print(f" {_T('dep_fail_msg', lang).format(missing_str)}")
+                pause_exit(1, lang)
+            else:
+                raise RuntimeError(_T("dep_fail_msg", lang).format(missing_str))
 
         pip_base_cmd = [
             sys.executable,
@@ -241,13 +231,10 @@ def check_dependencies(auto_install=False):
         if platform.system() == "Darwin":
             pip_base_cmd.extend(["--only-binary", "cryptography"])
 
-        std_pkgs = [p for p in missing if p != "anynet"]
-        in_venv = _in_virtualenv()
-
         def run_pip_install(pkg_args):
             cmd_primary = pip_base_cmd + pkg_args
             try:
-                subprocess.run(cmd_primary, check=True)
+                subprocess.run(cmd_primary, check=True, env=pip_env)
                 return
             except subprocess.CalledProcessError:
                 if in_venv:
@@ -258,6 +245,7 @@ def check_dependencies(auto_install=False):
                     subprocess.run(
                         pip_base_cmd + ["--user", "--break-system-packages"] + pkg_args,
                         check=True,
+                        env=pip_env,
                     )
                     return
                 except subprocess.CalledProcessError:
@@ -267,18 +255,23 @@ def check_dependencies(auto_install=False):
                     subprocess.run(
                         pip_base_cmd + ["--break-system-packages"] + pkg_args,
                         check=True,
+                        env=pip_env,
                     )
                     return
                 except subprocess.CalledProcessError:
                     pass
 
-            subprocess.run(pip_base_cmd + ["--user"] + pkg_args, check=True)
+            subprocess.run(pip_base_cmd + ["--user"] + pkg_args, check=True, env=pip_env)
 
         try:
-            if std_pkgs:
-                run_pip_install(std_pkgs)
-            if "anynet" in missing:
-                run_pip_install(["anynet", "--no-deps"])
+            if damaged:
+                repair_pkgs = list(damaged)
+                if any(p.startswith("PyQt6") for p in repair_pkgs):
+                    repair_pkgs.extend(["PyQt6-Qt6", "PyQt6-sip"])
+                run_pip_install(["--force-reinstall", "--no-cache-dir"] + repair_pkgs)
+            others = [requirement for requirement in missing if requirement not in damaged]
+            if others:
+                run_pip_install(others)
 
             _refresh_import_environment()
             print(f"\n{_T('dep_success', lang)}")
@@ -291,8 +284,6 @@ def check_dependencies(auto_install=False):
                 print(f" {_T('dep_fail_msg', lang).format(missing_str)}")
                 pause_exit(1, lang)
             else:
-                raise RuntimeError(
-                    f"Échec de l'installation automatique des dépendances : {missing_str}"
-                ) from e
+                raise RuntimeError(_T("dep_fail_msg", lang).format(missing_str)) from e
     finally:
         sys.stdout = prev_stdout

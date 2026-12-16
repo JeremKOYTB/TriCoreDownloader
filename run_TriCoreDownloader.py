@@ -1,6 +1,5 @@
 import sys
 import os
-import io
 import shutil
 import stat
 from pathlib import Path
@@ -53,16 +52,43 @@ try:
 except Exception:
     pass
 
+if sys.platform == "win32":
+    win_dll_dirs = [
+        base_dir,
+        real_exe_dir,
+        os.path.join(base_dir, "cryptography", "hazmat", "bindings"),
+        os.path.join(base_dir, "abi3t-compat"),
+        os.path.join(real_exe_dir, "abi3t-compat"),
+    ]
+    if hasattr(os, "add_dll_directory"):
+        for d in win_dll_dirs:
+            if os.path.isdir(d):
+                try:
+                    os.add_dll_directory(d)
+                except Exception:
+                    pass
+    existing_win_path = os.environ.get("PATH", "")
+    valid_win_dirs = [d for d in win_dll_dirs if os.path.isdir(d)]
+    if valid_win_dirs:
+        os.environ["PATH"] = ";".join(valid_win_dirs) + ";" + existing_win_path
+
+
+def _pyqt6_usable():
+    try:
+        import PyQt6.QtWidgets
+        return True
+    except ImportError:
+        for name in [m for m in sys.modules if m == "PyQt6" or m.startswith("PyQt6.")]:
+            del sys.modules[name]
+        return False
+
 
 def _resolve_pyqt6_environment():
     if getattr(sys, "frozen", False):
         return True
 
-    try:
-        import PyQt6
+    if _pyqt6_usable():
         return True
-    except ImportError:
-        pass
 
     search_dirs = [base_dir, os.path.dirname(base_dir)]
     venv_names = [".venv", "venv", "env", "ENV", ".env"]
@@ -81,11 +107,8 @@ def _resolve_pyqt6_environment():
                     if os.path.isdir(sp_unix) and sp_unix not in sys.path:
                         sys.path.insert(0, sp_unix)
 
-    try:
-        import PyQt6
+    if _pyqt6_usable():
         return True
-    except ImportError:
-        pass
 
     if not os.environ.get("_TCD_REEXEC"):
         candidate_pythons = []
@@ -114,13 +137,9 @@ import json
 import warnings
 import traceback
 import logging
-import locale
 import platform
-import ssl
 import subprocess
 import time
-
-ssl._create_default_https_context = ssl._create_unverified_context
 
 
 def _get_appdata_directory():
@@ -200,152 +219,20 @@ def _setup_logging_mode():
 
 _setup_logging_mode()
 
-SYS_LANG = ""
+class _LauncherTexts(dict):
+    def __missing__(self, key):
+        return key
+
+    def get(self, key, default=None):
+        return self[key]
+
 
 try:
-    if sys.platform == "darwin":
-        try:
-            out = subprocess.check_output(
-                ["defaults", "read", "-g", "AppleLanguages"],
-                text=True,
-                timeout=1,
-                stderr=subprocess.DEVNULL,
-            )
-            for line in out.splitlines():
-                clean = line.strip().strip('",();')
-                if clean:
-                    SYS_LANG = clean[:2].upper()
-                    break
-        except Exception:
-            pass
-
-    if not SYS_LANG:
-        if os.name == "nt":
-            import ctypes
-            lang_id = ctypes.windll.kernel32.GetUserDefaultUILanguage()
-            sys_lang_raw = locale.windows_locale.get(lang_id)
-        else:
-            sys_lang_raw, _ = locale.getlocale()
-            if not sys_lang_raw or sys_lang_raw == "C":
-                sys_lang_raw = os.environ.get("LANG")
-
-        if sys_lang_raw:
-            SYS_LANG = sys_lang_raw[:2].upper()
+    from TriCoreDownloader.Languages.locales import LOAD_ERRORS, detect_system_language, get_locale_dict
+    lang_dict = _LauncherTexts(get_locale_dict(detect_system_language()))
 except Exception:
-    pass
-
-if not SYS_LANG or SYS_LANG not in ["FR", "EN"]:
-    SYS_LANG = "EN"
-
-STRINGS = {
-    "FR": {
-        "CRASH_TITLE": "CRASH DÉTECTÉ / ERREUR FATALE",
-        "STARTING": "Démarrage de TriCoreDownloader...",
-        "DEP_OK": "Vérification des dépendances réussie.",
-        "WINDOW_INIT": "Initialisation de la fenêtre principale...",
-        "MACOS_OLD_TITLE": "Version de macOS non supportée",
-        "MACOS_OLD_DESC": "Cette version de macOS n'est pas prise en charge et ne pourra pas l'être (macOS 13 Ventura minimum requis pour les dépendances et PyQt6).\nVeuillez mettre à jour votre système.",
-        "MACOS_QUIT": "Quitter",
-        "CRASH_PAUSE": "Un crash est survenu. Appuyez sur Entrée pour quitter...",
-        "GUI_ERR_FAIL": "Impossible d'afficher la fenêtre d'erreur GUI : {err}",
-        "ADVICE_DOUBLE_CLICK": (
-            "[CONSEIL] Pour lancer l'application sous Windows :\n"
-            "  1. Si une version compilée (.exe) existe, utilisez-la directement (elle inclut déjà toutes les dépendances sans aucune installation).\n"
-            "  2. Sinon, exécutez le fichier 'start.bat' qui s'occupera d'installer et de configurer automatiquement toutes les dépendances nécessaires.\n"
-            "  3. Ou installez manuellement les dépendances nécessaires dans votre environnement Python."
-        ),
-        "ADVICE_GENERAL": (
-            "[CONSEIL] Le module 'PyQt6' n'est pas installé dans cet environnement Python.\n"
-            "- Si une version compilée (.exe, .dmg, .AppImage) existe, lancez-la directement (aucun prérequis nécessaire).\n"
-            "- Sinon, lancez le script 'start.bat' (Windows), 'start.command' (macOS) ou 'start.sh' (Linux) qui installera automatiquement toutes les dépendances."
-        ),
-        "CACHE_TITLE": "NETTOYAGE DES DOSSIERS __pycache__",
-        "CACHE_DESC": "Ce script va supprimer tous les dossiers '__pycache__' dans le dossier de l'application et ses sous-dossiers.",
-        "CACHE_USE_CASE": "À utiliser en cas de problème avec le cache Python ou simplement pour garder un projet propre.",
-        "CACHE_FROZEN_INFO": "[INFO] Version compilée détectée : les fichiers de cache Python ne sont actifs qu'en exécution depuis le code source.",
-        "CACHE_SEARCHING": "Recherche en cours...",
-        "CACHE_FOUND": "Trouvé :",
-        "CACHE_NOT_FOUND": "Aucun dossier '__pycache__' trouvé.",
-        "CACHE_TOTAL": "Nombre total trouvé :",
-        "CACHE_CONFIRM": "Confirmer la suppression ? (O/N) : ",
-        "CACHE_CANCELLED": "Opération annulée.",
-        "CACHE_DELETING": "Suppression en cours...",
-        "CACHE_DELETE_ITEM": "Suppression de :",
-        "CACHE_ERR_DELETE": "[ERREUR] Impossible de supprimer :",
-        "CACHE_SUMMARY": "Résumé :",
-        "CACHE_DELETED": "Supprimés :",
-        "CACHE_FAILED": "Échecs    :",
-        "SAVE_TITLE": "RÉINITIALISATION COMPLÈTE DES DONNÉES DE SAUVEGARDE",
-        "SAVE_INTRO": "NOTE : Ce script sert uniquement si l'application rencontre un souci, n'arrive pas à se lancer ou s'il est impossible d'effacer la sauvegarde.",
-        "SAVE_DESC": "Ce script va supprimer INTÉGRALEMENT le dossier de configuration et de sauvegarde :",
-        "SAVE_WARN": "ATTENTION : Cela va remettre l'application dans son état d'origine sans sauvegarde.",
-        "SAVE_NOT_FOUND": "[INFO] Le dossier n'existe pas ou a déjà été supprimé.",
-        "SAVE_CONFIRM": "Voulez-vous vraiment supprimer ce dossier et tout son contenu ? (O/N) : ",
-        "SAVE_CANCELLED": "Opération annulée. Rien n'a été modifié.",
-        "SAVE_DELETING": "Suppression du dossier en cours...",
-        "SAVE_SUCCESS": "[OK] Le dossier de configuration a été supprimé avec succès.",
-        "SAVE_ERROR": "[ERREUR] Impossible de supprimer le dossier :",
-        "PRESS_ENTER": "Appuyez sur Entrée pour quitter...",
-    },
-    "EN": {
-        "CRASH_TITLE": "CRASH DETECTED / FATAL ERROR",
-        "STARTING": "Starting TriCoreDownloader...",
-        "DEP_OK": "Dependencies check successful.",
-        "WINDOW_INIT": "Initializing main window...",
-        "MACOS_OLD_TITLE": "Unsupported macOS Version",
-        "MACOS_OLD_DESC": "This macOS version is not supported (macOS 13 Ventura minimum is required for dependencies and PyQt6).\nPlease upgrade your system.",
-        "MACOS_QUIT": "Quit",
-        "CRASH_PAUSE": "A crash occurred. Press Enter to exit...",
-        "GUI_ERR_FAIL": "Could not display GUI error window: {err}",
-        "ADVICE_DOUBLE_CLICK": (
-            "[ADVICE] To run the application on Windows:\n"
-            "  1. If a compiled executable (.exe) exists, run it directly (it already bundles all dependencies with no installation required).\n"
-            "  2. Otherwise, run the 'start.bat' script which will automatically install and configure all required dependencies for you.\n"
-            "  3. Or install the required dependencies manually in your Python environment."
-        ),
-        "ADVICE_GENERAL": (
-            "[ADVICE] The 'PyQt6' module is not installed in this Python environment.\n"
-            "- If a compiled executable (.exe, .dmg, .AppImage) exists, run it directly (no prerequisites needed).\n"
-            "- Otherwise, run 'start.bat' (Windows), 'start.command' (macOS), or 'start.sh' (Linux) to install dependencies automatically."
-        ),
-        "CACHE_TITLE": "CLEANING __pycache__ DIRECTORIES",
-        "CACHE_DESC": "This script will delete all '__pycache__' folders in the application directory and subdirectories.",
-        "CACHE_USE_CASE": "Use if you have issues with Python cache or simply to keep your project clean.",
-        "CACHE_FROZEN_INFO": "[INFO] Compiled build detected: Python bytecode cache is only active when running directly from source.",
-        "CACHE_SEARCHING": "Searching...",
-        "CACHE_FOUND": "Found:",
-        "CACHE_NOT_FOUND": "No '__pycache__' folders found.",
-        "CACHE_TOTAL": "Total found:",
-        "CACHE_CONFIRM": "Confirm deletion? (Y/N): ",
-        "CACHE_CANCELLED": "Operation cancelled.",
-        "CACHE_DELETING": "Deleting...",
-        "CACHE_DELETE_ITEM": "Deleting:",
-        "CACHE_ERR_DELETE": "[ERROR] Failed to delete:",
-        "CACHE_SUMMARY": "Summary:",
-        "CACHE_DELETED": "Deleted:",
-        "CACHE_FAILED": "Failed :",
-        "SAVE_TITLE": "COMPLETE SAVE DATA RESET",
-        "SAVE_INTRO": "NOTE: This script is intended for use if the application encounters an issue, fails to launch, or if it is impossible to delete save data.",
-        "SAVE_DESC": "This script will COMPLETELY delete the data and configuration directory:",
-        "SAVE_WARN": "WARNING: This will reset the application to its original state without any save data.",
-        "SAVE_NOT_FOUND": "[INFO] The directory does not exist or has already been deleted.",
-        "SAVE_CONFIRM": "Are you absolutely sure you want to delete this folder and all its contents? (Y/N): ",
-        "SAVE_CANCELLED": "Operation cancelled. Nothing was changed.",
-        "SAVE_DELETING": "Deleting directory...",
-        "SAVE_SUCCESS": "[OK] The configuration directory has been successfully deleted.",
-        "SAVE_ERROR": "[ERROR] Failed to delete the directory:",
-        "PRESS_ENTER": "Press Enter to exit...",
-    },
-}
-
-try:
-    from TriCoreDownloader.Languages.locales import get_locale_dict
-    lang_dict = get_locale_dict(SYS_LANG.lower())
-    for k, v in STRINGS.get(SYS_LANG, STRINGS["EN"]).items():
-        if k not in lang_dict:
-            lang_dict[k] = v
-except Exception:
-    lang_dict = STRINGS.get(SYS_LANG, STRINGS["EN"])
+    LOAD_ERRORS = []
+    lang_dict = _LauncherTexts()
 
 log_stream = sys.__stderr__ if sys.__stderr__ is not None else sys.stderr
 logging.basicConfig(
@@ -354,6 +241,8 @@ logging.basicConfig(
     handlers=[logging.StreamHandler(log_stream)] if log_stream else [],
 )
 logger = logging.getLogger("TriCoreBoot")
+for _name, _error in LOAD_ERRORS:
+    logger.warning("%s %s %s", lang_dict.get("log_lang_load_failed"), _name, _error)
 
 
 def check_macos_compatibility():
@@ -377,9 +266,9 @@ def check_macos_compatibility():
                 pass
 
         if major is not None and major < 13:
-            title = lang_dict.get("MACOS_OLD_TITLE", "Unsupported macOS Version")
-            desc = lang_dict.get("MACOS_OLD_DESC", "macOS 13 Ventura minimum required.")
-            btn = lang_dict.get("MACOS_QUIT", "Quit")
+            title = lang_dict.get("MACOS_OLD_TITLE")
+            desc = lang_dict.get("MACOS_OLD_DESC")
+            btn = lang_dict.get("MACOS_QUIT")
 
             script = (
                 f'display dialog "{desc}" '
@@ -395,9 +284,14 @@ def set_console_visibility(show=False):
     if os.name == "nt":
         try:
             import ctypes
-            hwnd = ctypes.windll.kernel32.GetConsoleWindow()
+            user32 = ctypes.windll.user32
+            user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            user32.ShowWindow.restype = ctypes.c_bool
+            kernel32 = ctypes.windll.kernel32
+            kernel32.GetConsoleWindow.restype = ctypes.c_void_p
+            hwnd = kernel32.GetConsoleWindow()
             if hwnd:
-                ctypes.windll.user32.ShowWindow(hwnd, 5 if show else 0)
+                user32.ShowWindow(hwnd, 5 if show else 7)
         except Exception:
             pass
 
@@ -424,10 +318,17 @@ def _attach_console_for_cli():
 
 def _force_rm_readonly(action, name, exc):
     try:
-        os.chmod(name, stat.S_IWRITE)
-        os.remove(name)
+        os.chmod(name, stat.S_IWRITE | 0o700)
+        if os.path.isdir(name):
+            os.rmdir(name)
+        else:
+            os.remove(name)
     except Exception:
         pass
+
+
+def _safe_rmtree(target_path):
+    shutil.rmtree(target_path, onexc=_force_rm_readonly)
 
 
 def execute_clean_pycache_cli():
@@ -485,7 +386,7 @@ def execute_clean_pycache_cli():
         if os.path.exists(path):
             print(f"{t.get('CACHE_DELETE_ITEM')} {path}")
             try:
-                shutil.rmtree(path, onerror=_force_rm_readonly)
+                _safe_rmtree(path)
                 if os.path.exists(path):
                     print(f"{t.get('CACHE_ERR_DELETE')} {path}")
                     failed += 1
@@ -520,7 +421,7 @@ def execute_clean_save_cli():
     print("=" * 60 + "\n")
     print(t.get("SAVE_INTRO") + "\n")
     print(t.get("SAVE_DESC"))
-    print(f"    [Path] : \"{target_dir}\"\n")
+    print("    " + t.get("log_path_label", "{0}").format(target_dir) + "\n")
     print(t.get("SAVE_WARN"))
 
     if not os.path.exists(target_dir):
@@ -547,11 +448,12 @@ def execute_clean_save_cli():
 
     print("\n" + t.get("SAVE_DELETING"))
     try:
-        shutil.rmtree(target_dir, onerror=_force_rm_readonly)
-        if not os.path.exists(target_dir):
+        from TriCoreDownloader.config import wipe_save_data
+        remaining = wipe_save_data()
+        if not remaining:
             print("\n" + t.get("SAVE_SUCCESS"))
         else:
-            print("\n" + t.get("SAVE_ERROR") + f" {target_dir}")
+            print("\n" + t.get("SAVE_ERROR") + f" {', '.join(remaining)}")
     except Exception as e:
         print("\n" + t.get("SAVE_ERROR") + f" {e}")
 
@@ -585,7 +487,7 @@ def crash_handler(exc_type, exc_value, exc_tb):
     if err_out:
         try:
             print("\n" + "=" * 70, file=err_out)
-            print(lang_dict.get("CRASH_TITLE", "FATAL ERROR"), file=err_out)
+            print(lang_dict.get("CRASH_TITLE"), file=err_out)
             print("=" * 70, file=err_out)
             print(tb_text, file=err_out)
             print("=" * 70, file=err_out)
@@ -599,11 +501,24 @@ def crash_handler(exc_type, exc_value, exc_tb):
         if not app:
             app = QApplication(sys.argv)
 
-        msg = QMessageBox()
-        msg.setIcon(QMessageBox.Icon.Critical)
-        msg.setWindowTitle(lang_dict.get("CRASH_TITLE", "Fatal Error"))
-        msg.setText(f"Fatal Error:\n{exc_value}")
-        msg.setDetailedText(tb_text)
+        title = lang_dict.get("CRASH_TITLE")
+        try:
+            from TriCoreDownloader.app_utils_dialogs import ErrorDialog, _early_text
+            text = _early_text("fatal_error_msg", "")
+            msg = ErrorDialog(
+                title, text, tb_text,
+                _early_text("btn_copy", ""), _early_text("btn_close", ""),
+                critical=True,
+                copied_label=_early_text("btn_copied", ""),
+            )
+        except Exception:
+            text = lang_dict.get("CRASH_TITLE", "")
+            msg = QMessageBox()
+            msg.setIcon(QMessageBox.Icon.Critical)
+            msg.setWindowTitle(title)
+            msg.setText(text)
+            msg.setDetailedText(tb_text)
+            msg.addButton(lang_dict.get("btn_ok", ""), QMessageBox.ButtonRole.AcceptRole)
         msg.exec()
         gui_shown = True
     except Exception as e:
@@ -611,7 +526,7 @@ def crash_handler(exc_type, exc_value, exc_tb):
             _attach_console_for_cli()
             set_console_visibility(show=True)
         err_out = sys.stderr if sys.stderr is not None else sys.__stderr__
-        err_msg = lang_dict.get("GUI_ERR_FAIL", "Impossible d'afficher la fenêtre d'erreur GUI : {err}").format(err=e)
+        err_msg = lang_dict.get("GUI_ERR_FAIL").format(err=e)
         if err_out:
             try:
                 print(f"{err_msg}", file=err_out)
@@ -623,9 +538,9 @@ def crash_handler(exc_type, exc_value, exc_tb):
             is_source = not getattr(sys, "frozen", False)
 
             if is_win and is_source:
-                advice = lang_dict.get("ADVICE_DOUBLE_CLICK", "")
+                advice = lang_dict.get("ADVICE_DOUBLE_CLICK")
             else:
-                advice = lang_dict.get("ADVICE_GENERAL", "")
+                advice = lang_dict.get("ADVICE_GENERAL")
 
             if advice and err_out:
                 try:
@@ -634,7 +549,7 @@ def crash_handler(exc_type, exc_value, exc_tb):
                     pass
 
     if not gui_shown or not getattr(sys, "frozen", False):
-        pause_msg = lang_dict.get("CRASH_PAUSE", "Un crash est survenu. Appuyez sur Entrée pour quitter...")
+        pause_msg = lang_dict.get("CRASH_PAUSE")
         try:
             input(f"\n{pause_msg}")
         except Exception:
@@ -667,7 +582,7 @@ def cleanup_temp_updater():
             for _ in range(3):
                 try:
                     if os.path.isdir(t):
-                        shutil.rmtree(t, onerror=_force_rm_readonly)
+                        _safe_rmtree(t)
                     else:
                         os.remove(t)
                     break
@@ -723,6 +638,29 @@ def _svg_bytes_to_qpixmap(svg_bytes, width=256, height=256, scale_ratio=1.0):
     return pix
 
 
+def _png_bytes(pixmap):
+    from PyQt6.QtCore import QBuffer, QByteArray, QIODevice
+
+    data = QByteArray()
+    buffer = QBuffer(data)
+    buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+    pixmap.save(buffer, "PNG")
+    buffer.close()
+    return bytes(data)
+
+
+def _rewrite_file(target, data, mode=0o644):
+    try:
+        changed = target.is_symlink() or target.read_bytes() != data
+    except OSError:
+        changed = True
+    if target.is_symlink() or target.is_file():
+        target.unlink()
+    target.write_bytes(data)
+    target.chmod(mode)
+    return changed
+
+
 def install_desktop_integration():
     if platform.system() != "Linux":
         return
@@ -758,22 +696,14 @@ def install_desktop_integration():
 
         from TriCoreDownloader.logos import TCD_MAIN_LOGO
 
-        logo_updated = False
         svg_target = scalable_dir / "TriCoreDownloader.svg"
-        
-        if not svg_target.exists() or svg_target.read_bytes() != TCD_MAIN_LOGO:
-            svg_target.write_bytes(TCD_MAIN_LOGO)
-            logo_updated = True
+        logo_updated = _rewrite_file(svg_target, TCD_MAIN_LOGO)
 
-        png_target = icons_dir / "TriCoreDownloader.png"
-        pixmap_target = pixmaps_dir / "TriCoreDownloader.png"
-
-        if logo_updated or not png_target.exists() or not pixmap_target.exists():
-            pm = _svg_bytes_to_qpixmap(TCD_MAIN_LOGO, 256, 256)
-            if not pm.isNull():
-                for target in [png_target, pixmap_target]:
-                    pm.save(str(target), "PNG")
-                logo_updated = True
+        pm = _svg_bytes_to_qpixmap(TCD_MAIN_LOGO, 256, 256)
+        if not pm.isNull():
+            png_data = _png_bytes(pm)
+            for target in (icons_dir / "TriCoreDownloader.png", pixmaps_dir / "TriCoreDownloader.png"):
+                logo_updated = _rewrite_file(target, png_data) or logo_updated
 
         desktop_target = apps_dir / "TriCoreDownloader.desktop"
         desktop_content = (
@@ -787,11 +717,7 @@ def install_desktop_integration():
             "StartupWMClass=TriCoreDownloader\n"
         )
 
-        desktop_updated = False
-        if not desktop_target.exists() or desktop_target.read_text(encoding="utf-8") != desktop_content:
-            desktop_target.write_text(desktop_content, encoding="utf-8")
-            desktop_target.chmod(0o755)
-            desktop_updated = True
+        desktop_updated = _rewrite_file(desktop_target, desktop_content.encode("utf-8"), 0o755)
 
         if logo_updated or desktop_updated:
             try:
@@ -815,16 +741,33 @@ def install_desktop_integration():
                 pass
 
     except Exception as e:
-        logger.warning(f"Desktop integration: {e}")
+        logger.warning(lang_dict.get("log_desktop_integration").format(e))
 
 
-def _get_mac_bundle_from_path(path):
-    abs_path = os.path.abspath(path)
-    parts = abs_path.split(os.sep)
-    for i, part in enumerate(parts):
-        if part.endswith(".app"):
-            return os.sep.join(parts[:i + 1])
-    return abs_path
+def _load_updater_module():
+    try:
+        import Updater
+        return Updater
+    except ModuleNotFoundError:
+        import importlib.util
+        candidates = []
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            candidates.append(os.path.join(meipass, "Updater.py"))
+        candidates.append(os.path.join(base_dir, "Updater.py"))
+        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+        candidates.append(os.path.join(exe_dir, "Updater.py"))
+        candidates.append(os.path.join(exe_dir, "_internal", "Updater.py"))
+        candidates.append(os.path.normpath(os.path.join(exe_dir, "..", "Resources", "Updater.py")))
+        for path in candidates:
+            if path and os.path.isfile(path):
+                spec = importlib.util.spec_from_file_location("Updater", path)
+                if spec is not None and spec.loader is not None:
+                    mod = importlib.util.module_from_spec(spec)
+                    sys.modules["Updater"] = mod
+                    spec.loader.exec_module(mod)
+                    return mod
+        raise
 
 
 def _launch_updater_mode(app=None, app_version=None):
@@ -834,7 +777,7 @@ def _launch_updater_mode(app=None, app_version=None):
         if "--original-target" not in sys.argv:
             sys.argv.extend(["--original-target", os.path.abspath(__file__)])
 
-    import Updater
+    Updater = _load_updater_module()
     Updater._relocate_and_relaunch_if_needed()
     Updater.main()
 
@@ -852,31 +795,62 @@ def main():
         _launch_updater_mode()
         return
 
-    logger.info(lang_dict.get("STARTING", "Starting..."))
+    from TriCoreDownloader import config as win_taskbar
 
-    try:
-        import netifaces2 as netifaces
-        sys.modules["netifaces"] = netifaces
-    except Exception:
-        pass
+    logger.info(lang_dict.get("STARTING"))
 
     warnings.filterwarnings("ignore", category=DeprecationWarning)
 
+    try:
+        from TriCoreDownloader.dependencies import check_dependencies
+        check_dependencies(auto_install=platform.system() != "Windows")
+        logger.info(lang_dict.get("DEP_OK"))
+    except Exception as e:
+        logger.error(lang_dict.get("log_deps_error", "{0}").format(e))
+
     from PyQt6.QtWidgets import QApplication
+    from PyQt6.QtCore import Qt, QtMsgType, qInstallMessageHandler
     from PyQt6.QtGui import QIcon
-    from TriCoreDownloader.config import load_config, APP_VERSION
+    from TriCoreDownloader.config import load_config
 
-    if os.name == "nt":
-        try:
-            import ctypes
-            myappid = f"tricoredownloader.app.{APP_VERSION}"
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(myappid)
-        except Exception:
-            pass
+    def _qt_msg_filter(msg_type, _context, message):
+        if message and "wildcard call disconnects from destroyed signal of QFFmpeg::" in message:
+            return
+        if msg_type == QtMsgType.QtDebugMsg:
+            return
+        if sys.__stderr__ is not None:
+            try:
+                sys.__stderr__.write(f"{message}\n")
+                sys.__stderr__.flush()
+            except Exception:
+                pass
 
+    qInstallMessageHandler(_qt_msg_filter)
+
+    win_taskbar.register_app_id()
+    win_taskbar.disable_power_throttling()
+
+    if hasattr(QApplication, "setHighDpiScaleFactorRoundingPolicy"):
+        QApplication.setHighDpiScaleFactorRoundingPolicy(
+            Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+        )
     app = QApplication(sys.argv)
     app.setApplicationName("TriCoreDownloader")
-    app.setDesktopFileName("TriCoreDownloader")
+    if sys.platform == "win32":
+        try:
+            from TriCoreDownloader.app_utils_dialogs import install_win32_icon_filter
+            install_win32_icon_filter(app)
+        except Exception:
+            pass
+    try:
+        from TriCoreDownloader.logos import get_application_icon
+        app_icon = get_application_icon()
+        if not app_icon.isNull():
+            app.setWindowIcon(app_icon)
+    except Exception:
+        pass
+    if platform.system() == "Linux":
+        app.setDesktopFileName("TriCoreDownloader")
 
     from TriCoreDownloader.logos import TCD_MAIN_LOGO
     try:
@@ -886,24 +860,14 @@ def main():
 
     if sys.platform == "darwin":
         active_logo = TCD_MAIN_LOGO_APPLE
-        pix = _svg_bytes_to_qpixmap(active_logo, 512, 512, scale_ratio=0.82)
+        pix = _svg_bytes_to_qpixmap(active_logo, 512, 512, scale_ratio=824.0 / 1024.0)
         if not pix.isNull():
             app.setWindowIcon(QIcon(pix))
     else:
-        pix = _svg_bytes_to_qpixmap(TCD_MAIN_LOGO, 256, 256)
-        if not pix.isNull():
-            app.setWindowIcon(QIcon(pix))
-
-    if platform.system() in ["Darwin", "Linux"]:
-        try:
-            from TriCoreDownloader.dependencies import check_dependencies
-            try:
-                check_dependencies(auto_install=True)
-            except TypeError:
-                check_dependencies()
-            logger.info(lang_dict.get("DEP_OK", "Dependencies OK"))
-        except Exception as e:
-            logger.error(f"Dependencies: {e}")
+        from TriCoreDownloader.logos import get_application_icon
+        app_icon = get_application_icon()
+        if not app_icon.isNull():
+            app.setWindowIcon(app_icon)
 
     if platform.system() == "Linux":
         install_desktop_integration()
@@ -914,13 +878,32 @@ def main():
     from TriCoreDownloader.app_main_logic import FirmwareApp
 
     initial_config, is_corrupted, tampered_rainbow = load_config()
-    update_app_theme(app, initial_config.get("theme", "auto"), initial_config.get("accent_color", ""))
+    update_app_theme(app, initial_config.get("theme", "auto"), initial_config.get("accent_color", ""), initial_config.get("console_mode", "NX"))
 
-    logger.info(lang_dict.get("WINDOW_INIT", "Initializing window..."))
+    logger.info(lang_dict.get("WINDOW_INIT"))
     window = FirmwareApp(initial_config, is_corrupted, tampered_rainbow)
 
-    set_console_visibility(show=False)
-    os._exit(app.exec())
+    if "--console" not in sys.argv:
+        set_console_visibility(show=False)
+    exit_code = app.exec()
+    try:
+        if not getattr(window, "_is_restarting", False) and hasattr(window, "perform_security_cleanup"):
+            window.perform_security_cleanup()
+        if hasattr(window, "audio") and hasattr(window.audio, "cleanup"):
+            window.audio.cleanup()
+        if hasattr(window, "app_lock") and window.app_lock.isLocked():
+            window.app_lock.unlock()
+    except Exception:
+        pass
+    try:
+        logging.shutdown()
+        if sys.stdout:
+            sys.stdout.flush()
+        if sys.stderr:
+            sys.stderr.flush()
+    except Exception:
+        pass
+    os._exit(exit_code)
 
 
 if __name__ == "__main__":
