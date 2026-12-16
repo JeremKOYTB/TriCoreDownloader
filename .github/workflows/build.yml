@@ -221,7 +221,7 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install --only-binary=:all: --no-binary=inflate64,pybcj -r requirements-build.txt
           python -m pip check
-          python -c "import PyInstaller, PyQt6.QtCore, requests, urllib3, certifi, cryptography.hazmat.bindings._rust, pyctr, py7zr, darkdetect"
+          python -c "import PyInstaller, PyQt6.QtCore, requests, urllib3, certifi, cryptography.hazmat.bindings._rust, pyctr, darkdetect"
 
       - name: Compile Windows Executable
         timeout-minutes: 20
@@ -355,7 +355,6 @@ jobs:
             --exclude-module wheel `
             --collect-all cryptography `
             --collect-all pyctr `
-            --collect-all py7zr `
             --collect-all certifi `
             --collect-submodules TriCoreDownloader.Languages `
             --hidden-import darkdetect `
@@ -441,7 +440,6 @@ jobs:
             --exclude-module wheel \
             --collect-all cryptography \
             --collect-all pyctr \
-            --collect-all py7zr \
             --collect-all certifi \
             --collect-submodules TriCoreDownloader.Languages \
             --hidden-import darkdetect \
@@ -617,7 +615,6 @@ jobs:
             --exclude-module wheel \
             --collect-all cryptography \
             --collect-all pyctr \
-            --collect-all py7zr \
             --collect-all certifi \
             --collect-submodules TriCoreDownloader.Languages \
             --hidden-import darkdetect \
