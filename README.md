@@ -1,6 +1,6 @@
 # TriCoreDownloader
 
-A GUI tool to download official Nintendo firmwares (Switch 1, Wii U, 3DS) directly from their servers.
+GUI downloader for official Switch 1, Wii U, and 3DS firmwares.
 
 <p align="center">
   <table align="center" style="border: none; border-collapse: collapse;">
