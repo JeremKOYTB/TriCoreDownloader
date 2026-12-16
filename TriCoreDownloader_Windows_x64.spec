@@ -43,7 +43,7 @@ hiddenimports = [
 ]
 hiddenimports += collect_submodules("TriCoreDownloader.Languages")
 
-for pkg in ("cryptography", "pyctr", "py7zr", "certifi"):
+for pkg in ("cryptography", "pyctr", "certifi"):
     tmp_ret = collect_all(pkg)
     datas += tmp_ret[0]
     binaries += tmp_ret[1]

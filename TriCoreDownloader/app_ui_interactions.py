@@ -12,7 +12,7 @@ from PyQt6 .QtWidgets import (
 QMessageBox ,QDialog ,
 QVBoxLayout ,QHBoxLayout ,QPushButton ,QLabel ,QApplication ,QCheckBox ,QWidget
 )
-from PyQt6.QtCore import Qt, QTimer, QByteArray, QUrl, QPoint
+from PyQt6.QtCore import Qt, QTimer, QByteArray, QUrl, QPoint, QRect, QSize
 from PyQt6.QtGui import QIcon, QPixmap, QDesktopServices
 
 from .config import EULA_FILE, CONFIG_FILE, APPDATA_DIR, APP_VERSION, TESTED_PYTHON, save_config
@@ -1207,12 +1207,23 @@ class UiInteractionsMixin :
         if hasattr (self ,"audio"):
             self .audio .fade_out_fast (duration =50 )
         zones =[z for z in (getattr (self ,"lbl_title",None ),getattr (self ,"scroll_area",None ))if z is not None ]
+        holes =[getattr (self ,"console_selector",None )]
+        indicator =getattr (self ,"nav_indicator",None )
+        if indicator is not None and self .tabs .currentIndex ()!=0 and self .nav_wrapper .isVisible ():
+            top_left =self .nav_wrapper .mapTo (self .centralWidget (),QPoint (0 ,indicator .y ()))
+            holes .append (QRect (top_left ,QSize (self .nav_wrapper .width (),indicator .height ())))
+
+        def change ():
+            self ._apply_console_mode (new_mode )
+            if hasattr (self ,"btn_tab_dl"):
+                self .btn_tab_dl .setChecked (True )
+
         crossfade (
         self .centralWidget (),
-        lambda :self ._apply_console_mode (new_mode ),
+        change ,
         480 ,
         zones =zones ,
-        hole =getattr (self ,"console_selector",None ),
+        hole =holes ,
         )
         self .sync_nav_buttons (0 )
 

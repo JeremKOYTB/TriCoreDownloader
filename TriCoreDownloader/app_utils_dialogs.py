@@ -1,4 +1,6 @@
 import ctypes
+import faulthandler
+import logging
 import math
 import os
 import socket
@@ -15,20 +17,22 @@ import weakref
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLayout, QFileDialog, QColorDialog,
     QLineEdit, QCheckBox, QPushButton, QApplication, QPlainTextEdit, QStyle, QMainWindow,
-    QGraphicsOpacityEffect, QMessageBox, QRadioButton, QScrollArea, QStyleOptionButton, QWidget
+    QGraphicsOpacityEffect, QMessageBox, QRadioButton, QScrollArea, QStyleOptionButton, QWidget,
+    QAbstractButton
 )
 from PyQt6.QtCore import (QEventLoop, 
     QObject, QEvent, Qt, QThread, QPoint, QPropertyAnimation,
-    QAbstractNativeEventFilter, QTimer, QRect, QRectF, QPointF, pyqtSignal
+    QAbstractNativeEventFilter, QTimer, QRect, QRectF, QPointF, pyqtSignal, QUrl
 )
-from PyQt6.QtGui import QClipboard, QColor, QCursor, QFontDatabase, QGuiApplication, QPainter, QRegion, QImage, QPixmap
+from PyQt6.QtGui import QClipboard, QDesktopServices, QColor, QCursor, QFontDatabase, QGuiApplication, QPainter, QRegion, QImage, QPixmap
 from urllib3.connection import HTTPConnection, HTTPSConnection
 from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
 
 try:
-    from .config import APPDATA_DIR
+    from .config import APPDATA_DIR, build_clean_subprocess_env
 except Exception:
     APPDATA_DIR = None
+    build_clean_subprocess_env = None
 
 
 def _early_text(key, fallback):
@@ -141,7 +145,8 @@ class ErrorDialog(QDialog):
         icon = QLabel()
         icon.setPixmap(self.style().standardIcon(pixmap_id).pixmap(40, 40))
         header.addWidget(icon, 0, Qt.AlignmentFlag.AlignTop)
-        message = QLabel(text)
+        report_text = _early_text("crash_report_msg", "")
+        message = QLabel(f"{report_text}\n\n{text}" if report_text else text)
         message.setTextFormat(Qt.TextFormat.PlainText)
         message.setWordWrap(True)
         message.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -160,7 +165,15 @@ class ErrorDialog(QDialog):
         self.copy_button.setAutoDefault(False)
         self.copy_button.clicked.connect(self._copy_error_details)
         buttons.addWidget(self.copy_button)
+        report_button = QPushButton(_early_text("btn_report_github", ""))
+        report_button.setAutoDefault(False)
+        report_button.clicked.connect(self._report_on_github)
+        buttons.addWidget(report_button)
         buttons.addStretch(1)
+        quit_button = QPushButton(_early_text("btn_quit_app", ""))
+        quit_button.setAutoDefault(False)
+        quit_button.clicked.connect(lambda: os._exit(1))
+        buttons.addWidget(quit_button)
         close_button = QPushButton(close_label)
         close_button.setDefault(True)
         close_button.setMinimumWidth(110)
@@ -180,6 +193,10 @@ class ErrorDialog(QDialog):
             height = min(height, int(area.height() * 0.9))
         self.setMinimumSize(min(480, width), min(360, height))
         self.resize(width, height)
+
+    def _report_on_github(self):
+        self._copy_error_details()
+        open_issues_page()
 
     def _copy_error_details(self):
         payload = self.details.toPlainText() or self._error_details or self._error_text
@@ -893,12 +910,9 @@ class DialogTransitionFilter(QObject):
             self._prepare_dialog_before_show(obj)
         elif etype == QEvent.Type.Show and isinstance(obj, QDialog) and obj.isWindow():
             self._prepare_dialog_before_show(obj)
-            ref = weakref.ref(obj)
-
-            def _recenter():
+            def _recenter(w=obj):
                 try:
-                    w = ref()
-                    if w is not None and w.isVisible():
+                    if w.isVisible():
                         fit_and_center_window(w)
                         fade_in_window(w)
                 except RuntimeError:
@@ -2163,9 +2177,15 @@ def crossfade(target, change, duration=220, zones=(), hole=None):
         overlay = (_ZoneFadeOverlay if zones else PixmapFadeOverlay)(target, snapshot)
         overlay.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         overlay.setGeometry(target.rect())
-        if hole is not None and hole.isVisible():
-            cut = QRect(hole.mapTo(target, QPoint(0, 0)), hole.size())
-            overlay.setMask(QRegion(overlay.rect()).subtracted(QRegion(cut)))
+        holes = hole if isinstance(hole, (list, tuple)) else (hole,)
+        visible = QRegion(overlay.rect())
+        for item in holes:
+            if isinstance(item, QRect):
+                visible = visible.subtracted(QRegion(item))
+            elif item is not None and item.isVisible():
+                visible = visible.subtracted(QRegion(QRect(item.mapTo(target, QPoint(0, 0)), item.size())))
+        if visible != QRegion(overlay.rect()):
+            overlay.setMask(visible)
         overlay.show()
         overlay.raise_()
         target._crossfade_overlay = overlay
@@ -2482,3 +2502,249 @@ class SocketAborter:
                 adapter.poolmanager.clear()
                 for proxy in list(adapter.proxy_manager.values()):
                     proxy.clear()
+
+
+ISSUES_URL = "https://github.com/JeremKOYTB/TriCoreDownloader/issues"
+FREEZE_MARKER = "TCD-FREEZE"
+FATAL_MARKERS = (FREEZE_MARKER, "Fatal Python error", "access violation", "stack overflow", "divide by zero")
+FREEZE_SECONDS = 15
+
+_log = logging.getLogger("TriCore")
+_state = {"native": None, "tracer": None, "handler": None, "watchdog": None}
+
+
+def _appdata_file(name):
+    return os.path.join(str(APPDATA_DIR), name)
+
+
+def session_log_path():
+    return _appdata_file("session.log")
+
+
+def open_issues_page():
+    QDesktopServices.openUrl(QUrl(ISSUES_URL))
+
+
+def begin_crash_recording():
+    previous = ""
+    try:
+        os.makedirs(str(APPDATA_DIR), exist_ok=True)
+        path = _appdata_file("native_crash.log")
+        if os.path.isfile(path):
+            with open(path, "r", encoding="utf-8", errors="replace") as handle:
+                previous = handle.read()[-65536:]
+        _state["native"] = open(path, "a", encoding="utf-8")
+        faulthandler.enable(file=_state["native"], all_threads=True)
+    except Exception:
+        _log.exception("faulthandler")
+    return previous
+
+
+def _clear_native_log():
+    handle = _state["native"]
+    if handle is not None:
+        try:
+            handle.seek(0)
+            handle.truncate()
+        except Exception:
+            pass
+
+
+def end_crash_recording():
+    watchdog = _state["watchdog"]
+    if watchdog is not None:
+        watchdog.stop()
+    faulthandler.disable()
+    _clear_native_log()
+
+
+class _Tracer(QObject):
+    def __init__(self, parent, translate):
+        super().__init__(parent)
+        self._translate = translate
+
+    def eventFilter(self, obj, event):
+        try:
+            kind = event.type()
+            if kind in (QEvent.Type.Show, QEvent.Type.Hide) and isinstance(obj, QWidget) and obj.isWindow():
+                key = "trace_window_shown" if kind == QEvent.Type.Show else "trace_window_closed"
+                _log.info(self._translate(key).format(f"{type(obj).__name__} '{obj.windowTitle()}'"))
+            elif kind == QEvent.Type.MouseButtonRelease and isinstance(obj, QAbstractButton):
+                _log.info(self._translate("trace_click").format(f"{obj.objectName() or type(obj).__name__} '{obj.text()}'"))
+        except Exception:
+            pass
+        return False
+
+
+def set_tracing(enabled, window):
+    app = QApplication.instance()
+    if app is None:
+        return
+    root = logging.getLogger()
+    _log.setLevel(logging.INFO)
+    if enabled and _state["tracer"] is None:
+        try:
+            path = session_log_path()
+            if os.path.isfile(path):
+                os.replace(path, _appdata_file("session.previous.log"))
+            handler = logging.FileHandler(path, mode="w", encoding="utf-8")
+            handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(threadName)s %(name)s: %(message)s"))
+            root.addHandler(handler)
+            _state["handler"] = handler
+        except OSError:
+            _log.exception("session.log")
+        _state["tracer"] = _Tracer(app, window.T)
+        app.installEventFilter(_state["tracer"])
+        _log.info(window.T("trace_session_start").format(window.app_version, sys.platform, sys.version.split()[0], session_log_path()))
+    elif not enabled and _state["tracer"] is not None:
+        app.removeEventFilter(_state["tracer"])
+        _state["tracer"] = None
+        if _state["handler"] is not None:
+            root.removeHandler(_state["handler"])
+            _state["handler"].close()
+            _state["handler"] = None
+
+
+def _wrap_app_log(window):
+    original = window.append_log
+
+    def append_log(*args, **kwargs):
+        if _state["tracer"] is not None and args:
+            _log.info(str(args[0]).strip())
+        return original(*args, **kwargs)
+
+    window.append_log = append_log
+
+
+def _install_thread_hooks():
+    def thread_hook(args):
+        _log.error("".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback)))
+
+    def unraisable_hook(args):
+        _log.error("".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback)))
+
+    threading.excepthook = thread_hook
+    sys.unraisablehook = unraisable_hook
+
+
+def _ask_force_quit(title, message):
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            flags = 0x4 | 0x30 | 0x1000 | 0x10000 | 0x40000
+            return ctypes.windll.user32.MessageBoxW(None, message, title, flags) == 6
+        if sys.platform == "darwin":
+            script = (
+                "on run argv\n"
+                "button returned of (display alert (item 1 of argv) message (item 2 of argv) "
+                "buttons {item 3 of argv, item 4 of argv})\n"
+                "end run"
+            )
+            yes, no = _state["watchdog"].answers
+            result = subprocess.run(["osascript", "-e", script, title, message, no, yes], capture_output=True, text=True, env=build_clean_subprocess_env())
+            return result.stdout.strip() == yes
+        for command in (
+            ["zenity", "--question", "--no-markup", f"--title={title}", f"--text={message}"],
+            ["kdialog", "--title", title, "--yesno", message],
+        ):
+            try:
+                code = subprocess.run(command, env=build_clean_subprocess_env()).returncode
+                if code in (0, 1):
+                    return code == 0
+            except FileNotFoundError:
+                continue
+    except Exception:
+        _log.exception("_ask_force_quit")
+    return False
+
+
+class _Watchdog(QObject):
+    def __init__(self, parent, window):
+        super().__init__(parent)
+        self._window = window
+        self._beats = 0
+        self._hidden_beats = 0
+        self._stopped = threading.Event()
+        self._lang = None
+        self.title = ""
+        self.message = ""
+        self.answers = ("", "")
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._beat)
+        self._timer.start(1000)
+        self._refresh_texts()
+        threading.Thread(target=self._watch, name="watchdog", daemon=True).start()
+
+    def stop(self):
+        self._stopped.set()
+        self._timer.stop()
+
+    def _refresh_texts(self):
+        lang = self._window.config.get("lang")
+        if lang != self._lang:
+            self._lang = lang
+            translate = self._window.T
+            self.title = translate("freeze_title")
+            self.message = translate("freeze_msg").format(_appdata_file("native_crash.log"))
+            self.answers = (translate("btn_yes"), translate("btn_no"))
+
+    def _beat(self):
+        self._beats += 1
+        try:
+            self._refresh_texts()
+            modal = QApplication.activeModalWidget()
+            if modal is not None and modal.isVisible() and modal.windowOpacity() < 0.05 and not sys.platform.startswith("linux"):
+                self._hidden_beats += 1
+                if self._hidden_beats >= 2:
+                    modal.setWindowOpacity(1.0)
+                    modal.raise_()
+                    modal.activateWindow()
+                    _log.warning(self._window.T("log_window_unhidden").format(f"{type(modal).__name__} '{modal.windowTitle()}'"))
+            else:
+                self._hidden_beats = 0
+        except Exception:
+            _log.exception("watchdog")
+
+    def _watch(self):
+        seen, stale, limit = 0, 0, FREEZE_SECONDS
+        while not self._stopped.wait(1.0):
+            if self._beats == 0 or self._beats != seen:
+                seen, stale = self._beats, 0
+                continue
+            stale += 1
+            if stale < limit:
+                continue
+            handle = _state["native"]
+            if handle is not None:
+                handle.write(f"\n{FREEZE_MARKER} {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+                handle.flush()
+                faulthandler.dump_traceback(file=handle, all_threads=True)
+            _log.error(self.title)
+            faulthandler.dump_traceback(all_threads=True) if sys.stderr is not None else None
+            if _ask_force_quit(self.title, self.message) and self._beats == seen:
+                os._exit(1)
+            stale, limit = 0, limit * 2
+
+
+def _report_previous(window, previous):
+    if not any(marker in previous for marker in FATAL_MARKERS):
+        return
+    _clear_native_log()
+    ErrorDialog(
+        window.T("fatal_error_title"),
+        window.T("previous_crash_msg"),
+        previous,
+        window.T("btn_copy"),
+        window.T("btn_close"),
+        parent=window,
+        copied_label=window.T("btn_copied"),
+    ).exec()
+
+
+def attach_crash_monitor(app, window, previous):
+    _install_thread_hooks()
+    _wrap_app_log(window)
+    set_tracing(bool(window.config.get("advanced_logs", False)), window)
+    _state["watchdog"] = _Watchdog(app, window)
+    app.aboutToQuit.connect(_state["watchdog"].stop)
+    QTimer.singleShot(1500, lambda: _report_previous(window, previous))

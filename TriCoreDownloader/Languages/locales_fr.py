@@ -409,7 +409,7 @@ STRINGS_FR ={
 
         <h3 style="color: #4da8da; margin-bottom: 5px; margin-top: 20px;">Composants tiers</h3>
         <p style="margin-top: 0; font-size: 12px; opacity: 0.8;">
-            hactool (SciresM), cdecrypt (VitaSmith), aria2c (Tatsuhiro Tsujikawa), pyctr, PyQt6, cryptography, requests, urllib3, certifi, py7zr, darkdetect, PyInstaller.
+            hactool (SciresM), cdecrypt (VitaSmith), aria2c (Tatsuhiro Tsujikawa), pyctr, PyQt6, cryptography, requests, urllib3, certifi, darkdetect, PyInstaller.
         </p>
     </div>""",
 "lbl_credits_text":"Informations sur les développeurs et les outils tiers.",
@@ -880,6 +880,17 @@ STRINGS_FR ={
 "PRESS_ENTER":"Appuyez sur Entrée pour quitter...",
 "log_desktop_integration":"Intégration au bureau : {0}",
 "log_open_folder_failed":"Impossible d'ouvrir le dossier : {0}",
+"crash_report_msg":"Il semblerait que TriCoreDownloader a planté... Veuillez le signaler sur GitHub, s'il vous plaît !",
+"btn_report_github":"Signaler sur GitHub",
+"btn_quit_app":"Quitter le programme",
+"freeze_title":"TriCoreDownloader ne répond plus",
+"freeze_msg":"Il semblerait que TriCoreDownloader a planté... Veuillez le signaler sur GitHub, s'il vous plaît !\n\nDétails : {0}\n\nVoulez-vous quitter le programme (fermeture forcée) ?",
+"previous_crash_msg":"La session précédente de TriCoreDownloader ne s'est pas terminée correctement. Les détails sont ci-dessous.",
+"log_window_unhidden":"Une fenêtre invisible bloquait l'application, elle a été réaffichée : {0}",
+"trace_window_shown":"Fenêtre ouverte : {0}",
+"trace_window_closed":"Fenêtre fermée : {0}",
+"trace_click":"Clic : {0}",
+"trace_session_start":"Journal détaillé : version {0}, système {1}, Python {2}, fichier {3}",
 "crash_console_title":"ERREUR FATALE DÉTECTÉE",
 "crash_press_enter":"Appuyez sur Entrée pour fermer cette fenêtre...",
 "log_audio_folder_missing":"Dossier des sons introuvable : {0}",

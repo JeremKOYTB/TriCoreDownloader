@@ -409,7 +409,7 @@ STRINGS_EN ={
 
         <h3 style="color: #4da8da; margin-bottom: 5px; margin-top: 20px;">Third-Party Components</h3>
         <p style="margin-top: 0; font-size: 12px; opacity: 0.8;">
-            hactool (SciresM), cdecrypt (VitaSmith), aria2c (Tatsuhiro Tsujikawa), pyctr, PyQt6, cryptography, requests, urllib3, certifi, py7zr, darkdetect, PyInstaller.
+            hactool (SciresM), cdecrypt (VitaSmith), aria2c (Tatsuhiro Tsujikawa), pyctr, PyQt6, cryptography, requests, urllib3, certifi, darkdetect, PyInstaller.
         </p>
     </div>""",
 "lbl_credits_text":"Information about the developers and third-party tools.",
@@ -880,6 +880,17 @@ STRINGS_EN ={
 "PRESS_ENTER":"Press Enter to exit...",
 "log_desktop_integration":"Desktop integration: {0}",
 "log_open_folder_failed":"Failed to open folder: {0}",
+"crash_report_msg":"It looks like TriCoreDownloader has crashed... Please report it on GitHub!",
+"btn_report_github":"Report on GitHub",
+"btn_quit_app":"Quit the program",
+"freeze_title":"TriCoreDownloader is not responding",
+"freeze_msg":"It looks like TriCoreDownloader has crashed... Please report it on GitHub!\n\nDetails: {0}\n\nDo you want to quit the program (force close)?",
+"previous_crash_msg":"The previous TriCoreDownloader session did not end properly. Details are below.",
+"log_window_unhidden":"An invisible window was blocking the app, it has been shown again: {0}",
+"trace_window_shown":"Window opened: {0}",
+"trace_window_closed":"Window closed: {0}",
+"trace_click":"Click: {0}",
+"trace_session_start":"Detailed log: version {0}, system {1}, Python {2}, file {3}",
 "crash_console_title":"FATAL CRASH DETECTED",
 "crash_press_enter":"Press Enter to close this window...",
 "log_audio_folder_missing":"Audio folder not found: {0}",

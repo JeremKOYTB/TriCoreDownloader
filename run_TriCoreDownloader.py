@@ -818,12 +818,7 @@ def main():
             return
         if msg_type == QtMsgType.QtDebugMsg:
             return
-        if sys.__stderr__ is not None:
-            try:
-                sys.__stderr__.write(f"{message}\n")
-                sys.__stderr__.flush()
-            except Exception:
-                pass
+        logging.getLogger("Qt").warning(message)
 
     qInstallMessageHandler(_qt_msg_filter)
 
@@ -880,12 +875,16 @@ def main():
     initial_config, is_corrupted, tampered_rainbow = load_config()
     update_app_theme(app, initial_config.get("theme", "auto"), initial_config.get("accent_color", ""), initial_config.get("console_mode", "NX"))
 
+    from TriCoreDownloader.app_utils_dialogs import attach_crash_monitor, begin_crash_recording, end_crash_recording
+    previous_crash = begin_crash_recording()
     logger.info(lang_dict.get("WINDOW_INIT"))
     window = FirmwareApp(initial_config, is_corrupted, tampered_rainbow)
+    attach_crash_monitor(app, window, previous_crash)
 
     if "--console" not in sys.argv:
         set_console_visibility(show=False)
     exit_code = app.exec()
+    end_crash_recording()
     try:
         if not getattr(window, "_is_restarting", False) and hasattr(window, "perform_security_cleanup"):
             window.perform_security_cleanup()

@@ -48,7 +48,7 @@ hiddenimports = [
     "Updater",
 ]
 
-required = ("PyQt6", "requests", "urllib3", "certifi", "cryptography", "pyctr", "py7zr", "darkdetect")
+required = ("PyQt6", "requests", "urllib3", "certifi", "cryptography", "pyctr", "darkdetect")
 missing = [name for name in required if importlib.util.find_spec(name) is None]
 allowed = set() if os.environ.get("CI") else set(os.environ.get("TCD_LOCAL_BUILD_WITHOUT", "").split(","))
 blocking = [name for name in missing if name not in allowed]
@@ -57,7 +57,7 @@ if blocking:
 if missing:
     print(f"WARNING: local test build without {', '.join(missing)}. Do not publish this executable.")
 
-for pkg in ("cryptography", "pyctr", "py7zr", "certifi"):
+for pkg in ("cryptography", "pyctr", "certifi"):
     collected_datas, collected_binaries, collected_imports = collect_all(pkg)
     datas += collected_datas
     binaries += collected_binaries

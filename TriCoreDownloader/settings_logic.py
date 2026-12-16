@@ -567,6 +567,8 @@ class SettingsMixin:
         return True
 
     def on_adv_logs_toggle(self, checked):
+        from .app_utils_dialogs import set_tracing
+        set_tracing(checked, self)
         if not checked:
             self._is_loading_ui = True
             if hasattr(self, "chk_hide_warn"):

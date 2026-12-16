@@ -261,7 +261,7 @@ This tool combines software preservation work made possible by research shared a
 * Switch Tools: `SciresM` ([hactool](https://github.com/SciresM/hactool)).
 * Content Extraction: `VitaSmith` (file structures from the `cdecrypt` ([cdecrypt](https://github.com/VitaSmith/cdecrypt)) tool).
 * Fast Downloads: `Tatsuhiro Tsujikawa` (the `aria2c` ([aria2c](https://github.com/aria2/aria2)) program).
-* System Underpinnings: The `PyQt6` ([PyQt6](https://www.riverbankcomputing.com/software/pyqt/)) interface toolkit and the Python libraries [cryptography](https://github.com/pyca/cryptography), [requests](https://github.com/psf/requests), [urllib3](https://github.com/urllib3/urllib3), [certifi](https://github.com/certifi/python-certifi), [py7zr](https://github.com/miurahr/py7zr) and [darkdetect](https://github.com/albertosottile/darkdetect).
+* System Underpinnings: The `PyQt6` ([PyQt6](https://www.riverbankcomputing.com/software/pyqt/)) interface toolkit and the Python libraries [cryptography](https://github.com/pyca/cryptography), [requests](https://github.com/psf/requests), [urllib3](https://github.com/urllib3/urllib3), [certifi](https://github.com/certifi/python-certifi) and [darkdetect](https://github.com/albertosottile/darkdetect).
 * Compiled Builds: [PyInstaller](https://github.com/pyinstaller/pyinstaller).
 
 ---
