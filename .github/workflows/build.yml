@@ -41,17 +41,30 @@ on:
         type: string
         required: false
         default: ''
+      python_version:
+        description: 'Python version for the build'
+        type: string
+        required: false
+        default: '3.15'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   matrix-setup:
     name: Setup Build Matrix & Version
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
     outputs:
       targets: ${{ steps.set-targets.outputs.targets }}
       app_version: ${{ steps.extract-version.outputs.app_version }}
     steps:
       - name: Checkout Source Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
 
@@ -85,21 +98,31 @@ jobs:
           print(f'[INFO] Validated version: {version}')
           " "$GITHUB_OUTPUT"
 
+      - name: Check Sources Before Building
+        run: |
+          python3 -c "import ast, pathlib; [ast.parse(p.read_bytes(), str(p)) for p in [pathlib.Path('Updater.py'), pathlib.Path('run_TriCoreDownloader.py'), *pathlib.Path('TriCoreDownloader').rglob('*.py')]]"
+          PYTHONDONTWRITEBYTECODE=1 python3 -m TriCoreDownloader.Languages.locales
+
       - name: Compute Build Matrix
         id: set-targets
+        env:
+          BUILD_WINDOWS: ${{ inputs.build_windows }}
+          BUILD_LINUX: ${{ inputs.build_linux }}
+          BUILD_MACOS_ARM64: ${{ inputs.build_macos_arm64 }}
+          BUILD_MACOS_X64: ${{ inputs.build_macos_x64 }}
         run: |
           python3 -c "
-          import json, sys
+          import json, os, sys
 
           targets = []
-          if '${{ inputs.build_windows }}' == 'true':
+          if os.environ.get('BUILD_WINDOWS') == 'true':
               targets.append({'os': 'windows', 'arch': 'x64', 'runner': 'windows-latest'})
-          if '${{ inputs.build_linux }}' == 'true':
-              targets.append({'os': 'linux', 'arch': 'x86_64', 'runner': 'ubuntu-22.04'})
-          if '${{ inputs.build_macos_arm64 }}' == 'true':
+          if os.environ.get('BUILD_LINUX') == 'true':
+              targets.append({'os': 'linux', 'arch': 'x86_64', 'runner': 'ubuntu-24.04'})
+          if os.environ.get('BUILD_MACOS_ARM64') == 'true':
               targets.append({'os': 'macos-arm64', 'arch': 'arm64', 'runner': 'macos-latest'})
-          if '${{ inputs.build_macos_x64 }}' == 'true':
-              targets.append({'os': 'macos-x64', 'arch': 'x64', 'runner': 'macos-15-intel'})
+          if os.environ.get('BUILD_MACOS_X64') == 'true':
+              targets.append({'os': 'macos-x64', 'arch': 'x64', 'runner': 'macos-latest'})
 
           if not targets:
               print('ERROR: At least one build target must be selected!', file=sys.stderr)
@@ -113,32 +136,104 @@ jobs:
     name: Build (${{ matrix.target.os }})
     needs: matrix-setup
     runs-on: ${{ matrix.target.runner }}
+    timeout-minutes: 30
     strategy:
-      fail-fast: false
+      fail-fast: ${{ inputs.publish_mode != 'Artifacts' }}
       matrix:
         target: ${{ fromJson(needs.matrix-setup.outputs.targets) }}
     steps:
       - name: Checkout Source Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
 
       - name: Setup Python Environment
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
-          python-version: '3.12'
+          python-version: ${{ inputs.python_version || '3.15' }}
+          check-latest: ${{ inputs.publish_mode != 'Artifacts' }}
+
+      - name: Run Python under Rosetta (macOS x64)
+        if: matrix.target.os == 'macos-x64'
+        shell: bash
+        run: |
+          REAL_PYTHON=$(command -v python)
+          SHIMS="$RUNNER_TEMP/x64-shims"
+          mkdir -p "$SHIMS"
+          printf '#!/bin/bash\nexec arch -x86_64 "%s" "$@"\n' "$REAL_PYTHON" > "$SHIMS/python"
+          cp "$SHIMS/python" "$SHIMS/python3"
+          printf '#!/bin/bash\nexec arch -x86_64 "%s" -m PyInstaller "$@"\n' "$REAL_PYTHON" > "$SHIMS/pyinstaller"
+          chmod +x "$SHIMS"/*
+          echo "$SHIMS" >> "$GITHUB_PATH"
+
+      - name: Locate pip Cache
+        id: pip-cache
+        shell: bash
+        run: |
+          echo "dir=$(python -m pip cache dir)" >> "$GITHUB_OUTPUT"
+          echo "python=$(python -c 'import platform; print(platform.python_version())')" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pip Packages
+        uses: actions/cache@v6
+        with:
+          path: ${{ steps.pip-cache.outputs.dir }}
+          key: pip-${{ matrix.target.os }}-${{ steps.pip-cache.outputs.python }}-${{ hashFiles('requirements-build.txt') }}
+
+      - name: Install System Dependencies (Linux)
+        if: matrix.target.os == 'linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            libxcb-cursor0 \
+            libxcb-icccm4 \
+            libxcb-image0 \
+            libxcb-keysyms1 \
+            libxcb-randr0 \
+            libxcb-render-util0 \
+            libxcb-shape0 \
+            libxcb-util1 \
+            libxcb-xfixes0 \
+            libxcb-xinerama0 \
+            libxcb-xkb1 \
+            libxkbcommon-x11-0 \
+            libwayland-client0 \
+            libwayland-cursor0 \
+            libwayland-egl1 \
+            libpulse0 \
+            libasound2t64 \
+            libasound2-plugins \
+            libdbus-1-3 \
+            libegl1 \
+            libgl1 \
+            libssl-dev \
+            wget \
+            curl \
+            file
+
+      - name: Install Build Dependencies
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          if [ "${{ matrix.target.os }}" = "macos-x64" ]; then
+            python -c "import platform, sys; sys.exit(0 if platform.machine() == 'x86_64' else 'Python is not running as x86_64')"
+          fi
+          python -c "import sys, sysconfig; sys.exit('Free-threaded or pre-release Python is not supported') if sysconfig.get_config_var('Py_GIL_DISABLED') or sys.version_info.releaselevel != 'final' else None"
+          python -m pip install --upgrade pip
+          python -m pip install --only-binary=:all: --no-binary=inflate64,pybcj -r requirements-build.txt
+          python -m pip check
+          python -c "import PyInstaller, PyQt6.QtCore, requests, urllib3, certifi, cryptography.hazmat.bindings._rust, pyctr, py7zr, darkdetect"
 
       - name: Compile Windows Executable
+        timeout-minutes: 20
         if: matrix.target.os == 'windows'
         shell: pwsh
+        env:
+          RAW_VER: ${{ needs.matrix-setup.outputs.app_version }}
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install --prefer-binary pyinstaller requests urllib3 certifi cryptography netifaces2 pyctr py7zr darkdetect PyQt6
-          python -m pip install anynet --no-deps
 
           python -c "
-          import re
-          raw_ver = '${{ needs.matrix-setup.outputs.app_version }}'
+          import os, re
+          raw_ver = os.environ.get('RAW_VER', '')
           digits = [int(n) for n in re.findall(r'\d+', raw_ver)][:4]
           while len(digits) < 4:
               digits.append(0)
@@ -177,17 +272,53 @@ jobs:
               f.write(version_content)
           "
 
+          $extra_binaries = @()
+          $python_base = python -c "import sys; print(sys.base_prefix)"
+          $compat_dirs = @(
+              (Join-Path $python_base "abi3t-compat"),
+              (Join-Path $python_base "DLLs")
+          )
+          foreach ($cdir in $compat_dirs) {
+              if (Test-Path $cdir) {
+                  $env:PATH = "$cdir;$env:PATH"
+              }
+          }
+
+          $dll_candidates = @(
+              (Join-Path $python_base "abi3t-compat\python3t.dll"),
+              (Join-Path $python_base "DLLs\python3t.dll"),
+              (Join-Path $python_base "python3t.dll")
+          )
+          foreach ($cand in $dll_candidates) {
+              if (Test-Path $cand) {
+                  $extra_binaries += @(
+                      "--add-binary", "$cand;.",
+                      "--add-binary", "$cand;cryptography/hazmat/bindings",
+                      "--add-binary", "$cand;abi3t-compat"
+                  )
+                  break
+              }
+          }
+
           pyinstaller --noconfirm --onefile --windowed --clean --noupx --optimize 1 `
+            --paths "." `
             --icon "icons/TriCoreDownloader.ico" `
             --version-file "version_info.txt" `
-            --add-data "TriCoreDownloader/titles_cafe.json;TriCoreDownloader" `
+            $extra_binaries `
+            --add-data "Updater.py;." `
+            --add-data "TriCoreDownloader/CAFE/titles_cafe.json;TriCoreDownloader/CAFE" `
+            --add-data "TriCoreDownloader/CAFE/titlelist_wup_wiiu.csv;TriCoreDownloader/CAFE" `
+            --add-data "TriCoreDownloader/CAFE/titlelist_wupv_vwii.csv;TriCoreDownloader/CAFE" `
+            --add-data "TriCoreDownloader/CTR/titlelist_ctr.csv;TriCoreDownloader/CTR" `
+            --add-data "TriCoreDownloader/CTR/titlelist_ktr.csv;TriCoreDownloader/CTR" `
             --add-data "TriCoreDownloader/Songs;TriCoreDownloader/Songs" `
-            --add-data "TriCoreDownloader/Songs;Songs" `
             --add-data "TriCoreDownloader/Languages;TriCoreDownloader/Languages" `
             --add-data "icons;icons" `
             --add-data "icons/TriCoreDownloader.png;TriCoreDownloader" `
             --exclude-module PyQt6.QtWebEngineCore `
             --exclude-module PyQt6.QtWebEngineWidgets `
+            --exclude-module PyQt6.QtWebChannel `
+            --exclude-module PyQt6.QtWebSockets `
             --exclude-module PyQt6.QtQml `
             --exclude-module PyQt6.QtQuick `
             --exclude-module PyQt6.QtQuickWidgets `
@@ -197,17 +328,41 @@ jobs:
             --exclude-module PyQt6.QtPdf `
             --exclude-module PyQt6.QtPdfWidgets `
             --exclude-module PyQt6.QtDBus `
+            --exclude-module PyQt6.QtDesigner `
+            --exclude-module PyQt6.QtHelp `
+            --exclude-module PyQt6.QtMultimediaWidgets `
+            --exclude-module PyQt6.QtNfc `
+            --exclude-module PyQt6.QtOpenGL `
+            --exclude-module PyQt6.QtOpenGLWidgets `
+            --exclude-module PyQt6.QtPrintSupport `
+            --exclude-module PyQt6.QtRemoteObjects `
+            --exclude-module PyQt6.QtSensors `
+            --exclude-module PyQt6.QtSerialPort `
+            --exclude-module PyQt6.QtSpatialAudio `
+            --exclude-module PyQt6.QtSql `
+            --exclude-module PyQt6.QtTest `
+            --exclude-module PyQt6.QtTextToSpeech `
+            --exclude-module PyQt6.QtXml `
             --exclude-module tkinter `
+            --exclude-module unittest `
+            --exclude-module pydoc `
+            --exclude-module doctest `
+            --exclude-module test `
+            --exclude-module idlelib `
+            --exclude-module ensurepip `
+            --exclude-module pip `
+            --exclude-module setuptools `
+            --exclude-module wheel `
             --collect-all cryptography `
             --collect-all pyctr `
             --collect-all py7zr `
             --collect-all certifi `
             --collect-submodules TriCoreDownloader.Languages `
-            --hidden-import netifaces2 `
             --hidden-import darkdetect `
             --hidden-import PyQt6.QtSvg `
             --hidden-import PyQt6.QtMultimedia `
             --hidden-import Updater `
+            --hidden-import cryptography.hazmat.bindings._rust `
             --name "TriCoreDownloader_Windows_x64" `
             run_TriCoreDownloader.py
 
@@ -216,56 +371,41 @@ jobs:
           }
 
       - name: Upload Windows Executable
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         if: matrix.target.os == 'windows'
         with:
           name: TriCoreDownloader_Windows_x64
           path: dist/TriCoreDownloader_Windows_x64.exe
-          retention-days: 14
-
-      - name: Install System Dependencies (Linux)
-        if: matrix.target.os == 'linux'
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends \
-            libxcb-cursor0 \
-            libxcb-icccm4 \
-            libxcb-image0 \
-            libxcb-keysyms1 \
-            libxcb-render-util0 \
-            libxcb-shape0 \
-            libxcb-util1 \
-            libxcb-xfixes0 \
-            libxcb-xkb1 \
-            libxkbcommon-x11-0 \
-            libpulse0 \
-            libegl1 \
-            libgl1 \
-            libssl-dev \
-            wget \
-            curl \
-            file
+          compression-level: 0
+          retention-days: ${{ inputs.publish_mode == 'Artifacts' && 7 || 1 }}
 
       - name: Compile Linux AppImage
+        timeout-minutes: 20
         if: matrix.target.os == 'linux'
+        env:
+          APP_VER: ${{ needs.matrix-setup.outputs.app_version }}
         run: |
           ARCH=$(uname -m)
           export ARCH
 
-          python3 -m pip install --upgrade pip
-          python3 -m pip install --prefer-binary pyinstaller requests urllib3 certifi cryptography netifaces2 pyctr py7zr darkdetect PyQt6
-          python3 -m pip install anynet --no-deps
 
-          pyinstaller --noconfirm --onedir --windowed --clean --noupx --optimize 1 \
+          pyinstaller --noconfirm --onedir --windowed --clean --strip --noupx --optimize 1 \
+            --paths "." \
             --icon "icons/TriCoreDownloader.png" \
-            --add-data "TriCoreDownloader/titles_cafe.json:TriCoreDownloader" \
+            --add-data "Updater.py:." \
+            --add-data "TriCoreDownloader/CAFE/titles_cafe.json:TriCoreDownloader/CAFE" \
+            --add-data "TriCoreDownloader/CAFE/titlelist_wup_wiiu.csv:TriCoreDownloader/CAFE" \
+            --add-data "TriCoreDownloader/CAFE/titlelist_wupv_vwii.csv:TriCoreDownloader/CAFE" \
+            --add-data "TriCoreDownloader/CTR/titlelist_ctr.csv:TriCoreDownloader/CTR" \
+            --add-data "TriCoreDownloader/CTR/titlelist_ktr.csv:TriCoreDownloader/CTR" \
             --add-data "TriCoreDownloader/Songs:TriCoreDownloader/Songs" \
-            --add-data "TriCoreDownloader/Songs:Songs" \
             --add-data "TriCoreDownloader/Languages:TriCoreDownloader/Languages" \
             --add-data "icons:icons" \
             --add-data "icons/TriCoreDownloader.png:TriCoreDownloader" \
             --exclude-module PyQt6.QtWebEngineCore \
             --exclude-module PyQt6.QtWebEngineWidgets \
+            --exclude-module PyQt6.QtWebChannel \
+            --exclude-module PyQt6.QtWebSockets \
             --exclude-module PyQt6.QtQml \
             --exclude-module PyQt6.QtQuick \
             --exclude-module PyQt6.QtQuickWidgets \
@@ -274,24 +414,65 @@ jobs:
             --exclude-module PyQt6.QtPositioning \
             --exclude-module PyQt6.QtPdf \
             --exclude-module PyQt6.QtPdfWidgets \
-            --exclude-module PyQt6.QtDBus \
+            --exclude-module PyQt6.QtDesigner \
+            --exclude-module PyQt6.QtHelp \
+            --exclude-module PyQt6.QtMultimediaWidgets \
+            --exclude-module PyQt6.QtNfc \
+            --exclude-module PyQt6.QtOpenGL \
+            --exclude-module PyQt6.QtOpenGLWidgets \
+            --exclude-module PyQt6.QtPrintSupport \
+            --exclude-module PyQt6.QtRemoteObjects \
+            --exclude-module PyQt6.QtSensors \
+            --exclude-module PyQt6.QtSerialPort \
+            --exclude-module PyQt6.QtSpatialAudio \
+            --exclude-module PyQt6.QtSql \
+            --exclude-module PyQt6.QtTest \
+            --exclude-module PyQt6.QtTextToSpeech \
+            --exclude-module PyQt6.QtXml \
             --exclude-module tkinter \
+            --exclude-module unittest \
+            --exclude-module pydoc \
+            --exclude-module doctest \
+            --exclude-module test \
+            --exclude-module idlelib \
+            --exclude-module ensurepip \
+            --exclude-module pip \
+            --exclude-module setuptools \
+            --exclude-module wheel \
             --collect-all cryptography \
             --collect-all pyctr \
             --collect-all py7zr \
             --collect-all certifi \
             --collect-submodules TriCoreDownloader.Languages \
-            --hidden-import netifaces2 \
             --hidden-import darkdetect \
             --hidden-import PyQt6.QtSvg \
             --hidden-import PyQt6.QtMultimedia \
+            --hidden-import PyQt6.QtDBus \
             --hidden-import Updater \
             --name "TriCoreDownloader" \
             run_TriCoreDownloader.py
 
-          mkdir -p AppDir/usr/bin AppDir/usr/share/icons/hicolor/256x256/apps AppDir/icons
+          mkdir -p AppDir/usr/bin AppDir/usr/share/applications AppDir/usr/share/metainfo AppDir/usr/share/icons/hicolor/256x256/apps AppDir/icons
           cp -rv dist/TriCoreDownloader/* AppDir/usr/bin/
           chmod +x AppDir/usr/bin/TriCoreDownloader
+
+          for lib in \
+            libglib-2.0.so* libgobject-2.0.so* libgio-2.0.so* libgmodule-2.0.so* libgthread-2.0.so* \
+            libmount.so* libblkid.so* libselinux.so* libuuid.so* libcap.so* libexpat.so* libz.so* libffi.so* \
+            libdbus-1.so* libfontconfig.so* libfreetype.so* libdrm.so* \
+            libGL.so* libGLX.so* libGLdispatch.so* libEGL.so* \
+            libX11.so* libX11-xcb.so* libxcb.so* libgpg-error.so* \
+            libsystemd.so* libudev.so* libasound.so*; do
+            rm -f AppDir/usr/bin/_internal/$lib
+          done
+
+          QT_BASE="AppDir/usr/bin/_internal/PyQt6/Qt6"
+          if [ -d "$QT_BASE/translations" ]; then
+            find "$QT_BASE/translations" -type f ! -name 'qtbase_en.qm' ! -name 'qtbase_fr.qm' -delete
+          fi
+          for pdir in sqldrivers qml assetimporters geometryloaders renderers sceneparsers virtualkeyboard webview position geoservices texttospeech; do
+            rm -rf "$QT_BASE/plugins/$pdir"
+          done
 
           cp -rv icons/* AppDir/icons/
           cp -v icons/TriCoreDownloader.png AppDir/usr/share/icons/hicolor/256x256/apps/TriCoreDownloader.png
@@ -307,7 +488,7 @@ jobs:
           EOF
           chmod +x AppDir/AppRun
 
-          cat << EOF > AppDir/TriCoreDownloader.desktop
+          cat << EOF > AppDir/usr/share/applications/com.jeremko.tricoredownloader.desktop
           [Desktop Entry]
           Name=TriCoreDownloader
           Exec=TriCoreDownloader
@@ -316,7 +497,29 @@ jobs:
           Terminal=false
           Categories=Utility;Network;
           StartupWMClass=TriCoreDownloader
-          X-AppImage-Version=${{ needs.matrix-setup.outputs.app_version }}
+          X-AppImage-Version=${APP_VER}
+          EOF
+          ln -sf usr/share/applications/com.jeremko.tricoredownloader.desktop AppDir/com.jeremko.tricoredownloader.desktop
+
+          RELEASE_DATE=$(date -u +'%Y-%m-%d')
+          cat << EOF > AppDir/usr/share/metainfo/com.jeremko.tricoredownloader.appdata.xml
+          <?xml version="1.0" encoding="UTF-8"?>
+          <component type="desktop-application">
+            <id>com.jeremko.tricoredownloader</id>
+            <metadata_license>CC0-1.0</metadata_license>
+            <project_license>MIT</project_license>
+            <name>TriCoreDownloader</name>
+            <summary>Download official firmware for Nintendo Switch, 3DS and Wii U</summary>
+            <description>
+              <p>TriCoreDownloader downloads and verifies official system firmware packages for Nintendo Switch (NX), Nintendo 3DS (CTR/KTR), and Nintendo Wii U (CAFE).</p>
+            </description>
+            <launchable type="desktop-id">com.jeremko.tricoredownloader.desktop</launchable>
+            <url type="homepage">https://github.com/JeremKOYTB/TriCoreDownloader</url>
+            <releases>
+              <release version="${APP_VER#v}" date="${RELEASE_DATE}"/>
+            </releases>
+            <content_rating type="oars-1.1"/>
+          </component>
           EOF
 
           TOOL_URL="https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${ARCH}.AppImage"
@@ -338,41 +541,46 @@ jobs:
           echo "FINAL_NAME=${TARGET_NAME}" >> $GITHUB_ENV
 
       - name: Upload Linux AppImage
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         if: matrix.target.os == 'linux'
         with:
           name: ${{ env.FINAL_NAME }}
           path: ${{ env.OUTPUT_FILE }}
-          retention-days: 14
+          compression-level: 0
+          retention-days: ${{ inputs.publish_mode == 'Artifacts' && 7 || 1 }}
 
       - name: Compile macOS DMG (${{ matrix.target.arch }})
+        timeout-minutes: 20
         if: startsWith(matrix.target.os, 'macos')
         env:
-          MACOSX_DEPLOYMENT_TARGET: "13.0"
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          MACOSX_DEPLOYMENT_TARGET: "14.0"
+          APP_VER: ${{ needs.matrix-setup.outputs.app_version }}
+          TARGET_ARCH: ${{ matrix.target.arch }}
         run: |
-          brew install create-dmg
+          trap 'echo "Cancelled"; exit 130' INT TERM
+          rm -rf /tmp/create-dmg
+          git clone --depth 1 --branch v1.3.0 https://github.com/create-dmg/create-dmg.git /tmp/create-dmg
+          chmod +x /tmp/create-dmg/create-dmg
 
-          python3 -m pip install --upgrade pip
-          python3 -m pip install --prefer-binary pyinstaller requests urllib3 certifi cryptography netifaces2 pyctr py7zr darkdetect PyQt6
-          python3 -m pip install anynet --no-deps
-
-          APP_VER="${{ needs.matrix-setup.outputs.app_version }}"
-          TARGET_ARCH="${{ matrix.target.arch }}"
 
           pyinstaller --noconfirm --onedir --windowed --clean --noupx --optimize 1 \
+            --paths "." \
             --icon "icons/TriCoreDownloader.icns" \
             --osx-bundle-identifier "com.jeremko.tricoredownloader" \
-            --add-data "TriCoreDownloader/titles_cafe.json:TriCoreDownloader" \
+            --add-data "Updater.py:." \
+            --add-data "TriCoreDownloader/CAFE/titles_cafe.json:TriCoreDownloader/CAFE" \
+            --add-data "TriCoreDownloader/CAFE/titlelist_wup_wiiu.csv:TriCoreDownloader/CAFE" \
+            --add-data "TriCoreDownloader/CAFE/titlelist_wupv_vwii.csv:TriCoreDownloader/CAFE" \
+            --add-data "TriCoreDownloader/CTR/titlelist_ctr.csv:TriCoreDownloader/CTR" \
+            --add-data "TriCoreDownloader/CTR/titlelist_ktr.csv:TriCoreDownloader/CTR" \
             --add-data "TriCoreDownloader/Songs:TriCoreDownloader/Songs" \
-            --add-data "TriCoreDownloader/Songs:Songs" \
             --add-data "TriCoreDownloader/Languages:TriCoreDownloader/Languages" \
             --add-data "icons:icons" \
             --add-data "icons/TriCoreDownloader.png:TriCoreDownloader" \
-            --add-data "icons/TriCoreDownloader.Apple.svg:icons" \
             --exclude-module PyQt6.QtWebEngineCore \
             --exclude-module PyQt6.QtWebEngineWidgets \
+            --exclude-module PyQt6.QtWebChannel \
+            --exclude-module PyQt6.QtWebSockets \
             --exclude-module PyQt6.QtQml \
             --exclude-module PyQt6.QtQuick \
             --exclude-module PyQt6.QtQuickWidgets \
@@ -382,13 +590,36 @@ jobs:
             --exclude-module PyQt6.QtPdf \
             --exclude-module PyQt6.QtPdfWidgets \
             --exclude-module PyQt6.QtDBus \
+            --exclude-module PyQt6.QtDesigner \
+            --exclude-module PyQt6.QtHelp \
+            --exclude-module PyQt6.QtMultimediaWidgets \
+            --exclude-module PyQt6.QtNfc \
+            --exclude-module PyQt6.QtOpenGL \
+            --exclude-module PyQt6.QtOpenGLWidgets \
+            --exclude-module PyQt6.QtPrintSupport \
+            --exclude-module PyQt6.QtRemoteObjects \
+            --exclude-module PyQt6.QtSensors \
+            --exclude-module PyQt6.QtSerialPort \
+            --exclude-module PyQt6.QtSpatialAudio \
+            --exclude-module PyQt6.QtSql \
+            --exclude-module PyQt6.QtTest \
+            --exclude-module PyQt6.QtTextToSpeech \
+            --exclude-module PyQt6.QtXml \
             --exclude-module tkinter \
+            --exclude-module unittest \
+            --exclude-module pydoc \
+            --exclude-module doctest \
+            --exclude-module test \
+            --exclude-module idlelib \
+            --exclude-module ensurepip \
+            --exclude-module pip \
+            --exclude-module setuptools \
+            --exclude-module wheel \
             --collect-all cryptography \
             --collect-all pyctr \
             --collect-all py7zr \
             --collect-all certifi \
             --collect-submodules TriCoreDownloader.Languages \
-            --hidden-import netifaces2 \
             --hidden-import darkdetect \
             --hidden-import PyQt6.QtSvg \
             --hidden-import PyQt6.QtMultimedia \
@@ -397,6 +628,13 @@ jobs:
             run_TriCoreDownloader.py
 
           rm -rf dist/TriCoreDownloader
+          QT_MAC="dist/TriCoreDownloader.app/Contents/Frameworks/PyQt6/Qt6"
+          if [ -d "$QT_MAC/translations" ]; then
+            find "$QT_MAC/translations" -type f ! -name 'qtbase_en.qm' ! -name 'qtbase_fr.qm' -delete
+          fi
+          for pdir in sqldrivers qml assetimporters geometryloaders renderers sceneparsers virtualkeyboard webview position geoservices texttospeech; do
+            rm -rf "$QT_MAC/plugins/$pdir"
+          done
           mkdir -p dist/TriCoreDownloader.app/Contents/Resources
           cp -v icons/TriCoreDownloader.icns dist/TriCoreDownloader.app/Contents/Resources/TriCoreDownloader.icns
 
@@ -426,7 +664,7 @@ jobs:
               <key>CFBundleVersion</key>
               <string>${APP_VER}</string>
               <key>LSMinimumSystemVersion</key>
-              <string>13.0</string>
+              <string>14.0</string>
               <key>NSHighResolutionCapable</key>
               <true/>
               <key>NSPrincipalClass</key>
@@ -438,6 +676,14 @@ jobs:
           chmod -R +w dist/TriCoreDownloader.app
           chmod -R +x dist/TriCoreDownloader.app/Contents/MacOS/*
           codesign --force --deep --sign - dist/TriCoreDownloader.app
+
+          if [ "$TARGET_ARCH" = "x64" ]; then
+            BUILT_ARCH=$(lipo -archs dist/TriCoreDownloader.app/Contents/MacOS/TriCoreDownloader)
+            if [ "$BUILT_ARCH" != "x86_64" ]; then
+              echo "Expected an x86_64 app, got: $BUILT_ARCH"
+              exit 1
+            fi
+          fi
 
           cat << 'EOF' > make_volicon.py
           import sys, os, subprocess
@@ -612,7 +858,7 @@ jobs:
           tiffutil -cathidpicheck dmg_bg.png dmg_bg@2x.png -out dmg_bg.tiff
 
           DMG_NAME="TriCoreDownloader_macOS_${TARGET_ARCH}.dmg"
-          create-dmg \
+          /tmp/create-dmg/create-dmg \
             --volname "TriCore Downloader" \
             --volicon "VolumeIcon.icns" \
             --background "dmg_bg.tiff" \
@@ -629,7 +875,7 @@ jobs:
 
           if [ ! -f "dist/${DMG_NAME}" ]; then
             rm -f dist/rw.*.dmg
-            create-dmg \
+            /tmp/create-dmg/create-dmg \
               --skip-jenkins \
               --volname "TriCore Downloader" \
               --volicon "VolumeIcon.icns" \
@@ -649,40 +895,74 @@ jobs:
           echo "MAC_ARTIFACT_NAME=TriCoreDownloader_macOS_${TARGET_ARCH}" >> $GITHUB_ENV
 
       - name: Upload macOS DMG (${{ matrix.target.arch }})
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         if: startsWith(matrix.target.os, 'macos')
         with:
           name: ${{ env.MAC_ARTIFACT_NAME }}
           path: ${{ env.MAC_DMG_PATH }}
-          retention-days: 14
+          compression-level: 0
+          retention-days: ${{ inputs.publish_mode == 'Artifacts' && 7 || 1 }}
 
   release:
     name: Publish Release
     needs: [matrix-setup, build]
     if: inputs.publish_mode != 'Artifacts'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
     permissions:
       contents: write
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Ensure Start Scripts Are Executable
+        id: exec-bits
+        shell: bash
+        run: |
+          FIXED=()
+          for f in start.sh start.command; do
+            MODE=$(git ls-files -s -- "$f" | cut -c1-6)
+            if [ -z "$MODE" ]; then
+              echo "::warning title=Missing start script::$f is not in the repository."
+            elif [ "$MODE" != "100755" ]; then
+              git update-index --chmod=+x -- "$f"
+              FIXED+=("$f")
+            fi
+          done
+
+          TARGET="$GITHUB_SHA"
+          if [ ${#FIXED[@]} -gt 0 ]; then
+            if [ "$GITHUB_REF_TYPE" = "branch" ] \
+              && git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -q -m "Make start scripts executable" \
+              && git push -q origin "HEAD:$GITHUB_REF_NAME"; then
+              TARGET=$(git rev-parse HEAD)
+              echo "::notice title=Start scripts fixed::Execute permission added to: ${FIXED[*]}"
+            else
+              echo "::warning title=Start scripts not executable::Could not add the execute permission to: ${FIXED[*]}. The source archives of this release will need chmod +x."
+            fi
+          fi
+          echo "target_sha=$TARGET" >> "$GITHUB_OUTPUT"
 
       - name: Resolve Release Tag
         id: resolve-tag
+        env:
+          CUSTOM_TAG: ${{ inputs.custom_tag }}
+          RAW_VER: ${{ needs.matrix-setup.outputs.app_version }}
         run: |
-          if [ -n "${{ inputs.custom_tag }}" ]; then
-            TAG="${{ inputs.custom_tag }}"
+          if [ -n "$CUSTOM_TAG" ]; then
+            TAG="$CUSTOM_TAG"
             if [[ ! "$TAG" =~ ^v ]]; then
               TAG="v$TAG"
             fi
           else
-            RAW_VER="${{ needs.matrix-setup.outputs.app_version }}"
             TAG="v${RAW_VER#v}"
           fi
           echo "tag_name=${TAG}" >> $GITHUB_OUTPUT
 
       - name: Download Built Artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release_assets
           merge-multiple: true
@@ -693,6 +973,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           USER_NOTES: ${{ inputs.release_notes }}
           TAG: ${{ steps.resolve-tag.outputs.tag_name }}
+          TARGET_SHA: ${{ steps.exec-bits.outputs.target_sha }}
           RAW_VER: ${{ needs.matrix-setup.outputs.app_version }}
         run: |
           RELEASE_DATE=$(date -u +'%Y-%m-%d')
@@ -701,14 +982,14 @@ jobs:
           CHECKSUMS=$(cd release_assets && sha256sum TriCoreDownloader*)
 
           {
-            echo "[$CLEAN_VER] -$RELEASE_DATE"
+            echo "[$CLEAN_VER] - $RELEASE_DATE"
             echo ""
             if [ -n "$USER_NOTES" ]; then
               echo "$USER_NOTES"
             else
-              NOTES=$(gh api "repos/${{ github.repository }}/releases/generate-notes" \
+              NOTES=$(gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
                 -f tag_name="$TAG" \
-                -f target_commitish="${{ github.sha }}" \
+                -f target_commitish="$TARGET_SHA" \
                 --jq .body 2>/dev/null || true)
               if [ -n "$NOTES" ]; then
                 echo "$NOTES"
@@ -722,10 +1003,10 @@ jobs:
           } > release_body.md
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.resolve-tag.outputs.tag_name }}
-          target_commitish: ${{ github.sha }}
+          target_commitish: ${{ steps.exec-bits.outputs.target_sha }}
           name: ${{ steps.resolve-tag.outputs.tag_name }}
           draft: ${{ inputs.is_draft }}
           prerelease: ${{ inputs.publish_mode == 'Pre-release' }}
