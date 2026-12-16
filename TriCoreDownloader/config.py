@@ -189,7 +189,7 @@ def safe_rmtree(target_path, on_error=None) -> None:
     shutil.rmtree(target_path, onexc=handler)
 
 APP_NAME = "TriCoreDownloader"
-APP_VERSION = "3.0.0"
+APP_VERSION = "3.0.1"
 TESTED_PYTHON = (3, 15)
 IS_STORE_PYTHON = False
 _HARD_RESET_LOCK = False
