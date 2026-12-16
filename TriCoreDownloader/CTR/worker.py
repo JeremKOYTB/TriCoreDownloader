@@ -541,7 +541,10 @@ class CtrDownloaderWorker(QThread):
                 and self._current_extract_dir.exists()
                 and any(self._current_extract_dir.iterdir())
             ):
-                if not self.prompt_overwrite(fw_folder_name):
+                asked_at = time.monotonic()
+                overwrite = self.prompt_overwrite(fw_folder_name)
+                start_time += time.monotonic() - asked_at
+                if not overwrite:
                     self.log_signal.emit(f"\n[!] {self.T('log_action_cancelled')}")
                     self.finished_signal.emit(False, "CANCELLED")
                     return

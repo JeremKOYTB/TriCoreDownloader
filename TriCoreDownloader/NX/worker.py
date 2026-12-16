@@ -1112,7 +1112,10 @@ class DownloaderWorker(QThread, WorkerOperations):
                 previous.append(extract_dir)
             previous = [path for path in previous if os.path.exists(path)]
             if previous:
-                if not self.prompt_overwrite(ver_string_simple):
+                asked_at = time.time()
+                overwrite = self.prompt_overwrite(ver_string_simple)
+                self.start_time += time.time() - asked_at
+                if not overwrite:
                     self.log(f"\n[!] {self.T('log_action_cancelled')}")
                     self.finished_signal.emit(False, "CANCELLED")
                     return

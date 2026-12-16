@@ -22,6 +22,7 @@ from .config import (
     get_mac_app_bundle_path, build_clean_subprocess_env, get_user_downloads_dir,
 )
 from .styles import DEFAULT_ACCENT_COLORS
+from .custom_widgets import RoundedProgressBar
 from .app_downloader import (
     find_aria2c,
     install_aria2c,
@@ -884,6 +885,7 @@ class SettingsMixin:
 
 class Aria2InstallThread(QThread):
     progress = pyqtSignal(int)
+    detail = pyqtSignal(int, int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -895,10 +897,14 @@ class Aria2InstallThread(QThread):
     def cancel(self):
         self.cancelled = True
 
+    def _report(self, done, total):
+        self.progress.emit(min(99, done * 100 // max(total, 1)))
+        self.detail.emit(done, total)
+
     def run(self):
         try:
             self.path, self.version = install_aria2c(
-                lambda done, total: self.progress.emit(min(99, done * 100 // max(total, 1))),
+                self._report,
                 lambda: self.cancelled,
             )
         except InstallCancelled:
@@ -946,7 +952,13 @@ def _offer_manual_install(window):
 
 
 def _run_install(window):
-    dialog = QProgressDialog(window.T("msg_aria_downloading"), window.T("btn_cancel"), 0, 100, window)
+    title = window.T("msg_aria_downloading")
+    dialog = QProgressDialog(title, window.T("btn_cancel"), 0, 100, window)
+    bar = RoundedProgressBar(dialog)
+    bar.setTextVisible(False)
+    bar.setStyleSheet("QProgressBar { min-height: 12px; max-height: 12px; }")
+    dialog.setBar(bar)
+    dialog.setMinimumWidth(360)
     dialog.setWindowTitle(window.T("msg_aria_info_title"))
     dialog.setWindowModality(Qt.WindowModality.WindowModal)
     dialog.setMinimumDuration(0)
@@ -955,7 +967,21 @@ def _run_install(window):
 
     thread = Aria2InstallThread()
     loop = QEventLoop()
+
+    def show_detail(done, total):
+        if total <= 0 or thread.cancelled:
+            return
+        if done >= total:
+            dialog.setLabelText(window.T("msg_aria_installing"))
+            return
+        sizes = [f"{value / 1048576:.1f}" for value in (done, total)]
+        if window.config.get("lang", "en") == "fr":
+            sizes = [value.replace(".", ",") for value in sizes]
+        line = window.T("msg_aria_progress").format(done * 100 // total, *sizes)
+        dialog.setLabelText(f"{title}\n{line}")
+
     thread.progress.connect(dialog.setValue)
+    thread.detail.connect(show_detail)
     thread.finished.connect(loop.quit)
     dialog.canceled.connect(thread.cancel)
     dialog.setValue(0)

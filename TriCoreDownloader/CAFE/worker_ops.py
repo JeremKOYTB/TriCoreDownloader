@@ -28,7 +28,7 @@ from .wiiu_core import (
 )
 from ..config import SAFE_TCP_RCVBUF
 from ..app_downloader import iter_title_csv ,load_title_csv
-from ..app_utils_dialogs import wait_before_retry
+from ..app_utils_dialogs import STREAM_READ_SIZE, SlowWatch, counted_transfer, wait_before_retry
 CDN_HOSTS =[
 "ccs.cdn.c.shop.nintendowifi.net",
 "ccs.cdn.wup.shop.nintendo.net",
@@ -782,6 +782,7 @@ def _probe_range_total (session ,sticky_url ):
 def _download_segment (session ,url ,file_path ,start ,end ,is_running_cb ,T_cb ,log_cb =None ):
     pos =start
     last_error =""
+    watch = SlowWatch()
     for attempt in range (MAX_RETRIES ):
         if not is_running_cb ():
             return False
@@ -790,20 +791,28 @@ def _download_segment (session ,url ,file_path ,start ,end ,is_running_cb ,T_cb 
             headers =dict (DL_HEADERS )
             headers ["Range"]=f"bytes={pos }-{end }"
             with MULTI_STREAM_SLOTS :
-                r =session .get (sticky_url ,headers =headers ,stream =True ,timeout =FAST_REQ_TIMEOUT )
-                try :
-                    if r .status_code !=206 :
-                        raise RuntimeError (f"HTTP {r .status_code }")
-                    with open (file_path ,"r+b",buffering =1024 *1024 )as f :
-                        f .seek (pos )
-                        for chunk in r .iter_content (chunk_size =1024 *1024 ):
-                            if not is_running_cb ():
-                                return False
-                            if chunk :
-                                f .write (chunk )
-                                pos +=len (chunk )
-                finally :
-                    r .close ()
+                slow = True
+                while slow:
+                    slow = False
+                    headers["Range"] = f"bytes={pos}-{end}"
+                    r =session .get (sticky_url ,headers =headers ,stream =True ,timeout =FAST_REQ_TIMEOUT )
+                    try :
+                        if r .status_code !=206 :
+                            raise RuntimeError (f"HTTP {r .status_code }")
+                        watch.start()
+                        with open (file_path ,"r+b",buffering =1024 *1024 )as f :
+                            f .seek (pos )
+                            for chunk in r .iter_content (chunk_size =STREAM_READ_SIZE ):
+                                if not is_running_cb ():
+                                    return False
+                                if chunk :
+                                    f .write (chunk )
+                                    pos +=len (chunk )
+                                    if watch.should_restart(len(chunk), end + 1 - pos):
+                                        slow = True
+                                        break
+                    finally :
+                        r .close ()
             if pos ==end +1 :
                 return True
             last_error =T_cb ("err_dl_cut").format (pos -start ,end +1 -start )
@@ -867,7 +876,12 @@ def _download_multi_stream (session ,url ,dst_path ,tmp_path ,is_running_cb ,T_c
         T_cb ("log_cafe_dl_file_ok").format (os .path .basename (dst_path ),total )
         )
     return True
-def download_file (
+def download_file(*args, **kwargs):
+    with counted_transfer():
+        return _fetch_file(*args, **kwargs)
+
+
+def _fetch_file (
 session ,
 url ,
 dst_path ,
@@ -912,52 +926,63 @@ aria2 =None ,
     last_error_msg =""
     total_downloaded =0
     target_size =0
+    watch = SlowWatch()
     for attempt in range (MAX_RETRIES ):
         if not is_running_cb ():
             return False
         sticky_url =apply_sticky_cdn (url )
         try :
-            try :
-                total_downloaded =os .path .getsize (tmp_path )
-            except OSError :
-                total_downloaded =0
-            headers ={
-            "User-Agent":"WiiUDownloader/1.0",
-            "Accept-Encoding":"identity",
-            }
-            if total_downloaded >0 :
-                headers ["Range"]=f"bytes={total_downloaded }-"
-            r =session .get (sticky_url ,headers =headers ,stream =True ,timeout =FAST_REQ_TIMEOUT )
-            if r .status_code ==416 :
-                r .close ()
-                force_remove (tmp_path ,T_cb ,log_cb )
-                total_downloaded =0
-                headers .pop ("Range",None )
-                r =session .get (sticky_url ,headers =headers ,stream =True ,timeout =FAST_REQ_TIMEOUT )
-            try :
-                r .raise_for_status ()
-                content_length =int (r .headers .get ("Content-Length",0 ))
-                mode ="ab"if r .status_code ==206 else "wb"
-                if mode =="wb":
+            while True:
+                try :
+                    total_downloaded =os .path .getsize (tmp_path )
+                except OSError :
                     total_downloaded =0
-                target_size =(
-                total_downloaded +content_length
-                if mode =="ab"
-                else content_length
-                )
-                if target_size >0 and total_downloaded ==target_size :
-                    force_replace (tmp_path ,dst_path )
-                    return True
-                with open (tmp_path ,mode ,buffering =CHUNK_SIZE )as f :
-                    for chunk in r .iter_content (chunk_size =1024 *1024 ):
-                        if not is_running_cb ():
-                            r .close ()
-                            return False
-                        if chunk :
-                            f .write (chunk )
-                            total_downloaded +=len (chunk )
-            finally :
-                r .close ()
+                headers ={
+                "User-Agent":"WiiUDownloader/1.0",
+                "Accept-Encoding":"identity",
+                }
+                if total_downloaded >0 :
+                    headers ["Range"]=f"bytes={total_downloaded }-"
+                slow = False
+                r =session .get (sticky_url ,headers =headers ,stream =True ,timeout =FAST_REQ_TIMEOUT )
+                if r .status_code ==416 :
+                    r .close ()
+                    force_remove (tmp_path ,T_cb ,log_cb )
+                    total_downloaded =0
+                    headers .pop ("Range",None )
+                    r =session .get (sticky_url ,headers =headers ,stream =True ,timeout =FAST_REQ_TIMEOUT )
+                try :
+                    r .raise_for_status ()
+                    content_length =int (r .headers .get ("Content-Length",0 ))
+                    mode ="ab"if r .status_code ==206 else "wb"
+                    if mode =="wb":
+                        if "Range" in headers:
+                            watch.disable()
+                        total_downloaded =0
+                    target_size =(
+                    total_downloaded +content_length
+                    if mode =="ab"
+                    else content_length
+                    )
+                    if target_size >0 and total_downloaded ==target_size :
+                        force_replace (tmp_path ,dst_path )
+                        return True
+                    watch.start()
+                    with open (tmp_path ,mode ,buffering =CHUNK_SIZE )as f :
+                        for chunk in r .iter_content (chunk_size =STREAM_READ_SIZE ):
+                            if not is_running_cb ():
+                                r .close ()
+                                return False
+                            if chunk :
+                                f .write (chunk )
+                                total_downloaded +=len (chunk )
+                                if watch.should_restart(len(chunk), target_size - total_downloaded):
+                                    slow = True
+                                    break
+                finally :
+                    r .close ()
+                if not slow:
+                    break
             if target_size >0 :
                 if total_downloaded <target_size :
                     raise RuntimeError (

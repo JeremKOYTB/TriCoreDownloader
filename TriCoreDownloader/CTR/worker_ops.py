@@ -25,7 +25,7 @@ from .core_3ds import (
 )
 from ..config import SAFE_TCP_RCVBUF, format_title_label
 from ..app_downloader import load_title_csv
-from ..app_utils_dialogs import SocketAborter, wait_before_retry
+from ..app_utils_dialogs import STREAM_READ_SIZE, SlowWatch, SocketAborter, counted_transfer, wait_before_retry
 CDNS = [
     "http://nus.cdn.c.shop.nintendowifi.net/ccs/download",
     "https://nus.cdn.c.shop.nintendowifi.net/ccs/download",
@@ -272,6 +272,48 @@ def get_yls_db(sys_type: str, is_stopped_cb=None, log_cb=None, T_cb=None) -> dic
             entries.append((parse_fw_string(fv_str), tv_clean))
         db.setdefault(region, {}).setdefault(t_id, []).extend(entries)
     return db
+def _stream_resumable(req_url: str, tmp_path: Path, expected_size: int, is_stopped_cb=None):
+    host = (urlparse(req_url).hostname or "").lower()
+    watch = SlowWatch()
+    while True:
+        try:
+            have = tmp_path.stat().st_size
+        except OSError:
+            have = 0
+        if have > expected_size:
+            _safe_unlink(tmp_path)
+            have = 0
+        headers = {"Range": f"bytes={have}-"} if have > 0 else {}
+        with SHARED_SESSION.get(
+            req_url, headers=headers, stream=True, timeout=(8, 25), verify=_verify_tls_for_url(req_url)
+        ) as r:
+            if r.status_code not in (200, 206):
+                return r.status_code, have
+            resumed = r.status_code == 206
+            if not resumed:
+                if have > 0:
+                    with _CTR_RANGE_LOCK:
+                        _CTR_RANGE_UNSUPPORTED.add(host)
+                have = 0
+            written = have
+            slow = False
+            watch.start()
+            with open(tmp_path, "ab" if resumed else "wb", buffering=CHUNK_SIZE) as f:
+                for chunk in r.iter_content(chunk_size=STREAM_READ_SIZE):
+                    if is_stopped_cb and is_stopped_cb():
+                        return "STOPPED", written
+                    if chunk:
+                        f.write(chunk)
+                        written += len(chunk)
+                        if host not in _CTR_RANGE_UNSUPPORTED and watch.should_restart(
+                            len(chunk), expected_size - written
+                        ):
+                            slow = True
+                            break
+        if not slow:
+            return 200, written
+
+
 def _download_ctr_multi_stream(req_url: str, content_path: Path, tmp_path: Path, expected_size: int, is_stopped_cb=None):
     host = (urlparse(req_url).hostname or "").lower()
     with _CTR_RANGE_LOCK:
@@ -287,32 +329,40 @@ def _download_ctr_multi_stream(req_url: str, content_path: Path, tmp_path: Path,
         start, end = span
         written = 0
         with _CTR_RANGE_SLOTS:
-            if (is_stopped_cb and is_stopped_cb()) or failed.is_set():
-                raise RuntimeError("STOPPED")
-            with SHARED_SESSION.get(
-                req_url,
-                headers={"Range": f"bytes={start}-{end}"},
-                stream=True,
-                timeout=(8, 25),
-                verify=verify,
-            ) as r:
-                if r.status_code == 200:
-                    if host:
-                        with _CTR_RANGE_LOCK:
-                            _CTR_RANGE_UNSUPPORTED.add(host)
-                    failed.set()
-                    raise ValueError("NO_RANGE")
-                if r.status_code != 206:
-                    failed.set()
-                    raise ValueError(f"HTTP {r.status_code}")
-                with open(tmp_path, "r+b", buffering=1024 * 1024) as f:
-                    f.seek(start)
-                    for chunk in r.iter_content(chunk_size=1024 * 1024):
-                        if (is_stopped_cb and is_stopped_cb()) or failed.is_set():
-                            raise RuntimeError("STOPPED")
-                        if chunk:
-                            f.write(chunk)
-                            written += len(chunk)
+            watch = SlowWatch()
+            slow = True
+            while slow:
+                slow = False
+                if (is_stopped_cb and is_stopped_cb()) or failed.is_set():
+                    raise RuntimeError("STOPPED")
+                with SHARED_SESSION.get(
+                    req_url,
+                    headers={"Range": f"bytes={start + written}-{end}"},
+                    stream=True,
+                    timeout=(8, 25),
+                    verify=verify,
+                ) as r:
+                    if r.status_code == 200:
+                        if host:
+                            with _CTR_RANGE_LOCK:
+                                _CTR_RANGE_UNSUPPORTED.add(host)
+                        failed.set()
+                        raise ValueError("NO_RANGE")
+                    if r.status_code != 206:
+                        failed.set()
+                        raise ValueError(f"HTTP {r.status_code}")
+                    watch.start()
+                    with open(tmp_path, "r+b", buffering=1024 * 1024) as f:
+                        f.seek(start + written)
+                        for chunk in r.iter_content(chunk_size=STREAM_READ_SIZE):
+                            if (is_stopped_cb and is_stopped_cb()) or failed.is_set():
+                                raise RuntimeError("STOPPED")
+                            if chunk:
+                                f.write(chunk)
+                                written += len(chunk)
+                                if watch.should_restart(len(chunk), end - start + 1 - written):
+                                    slow = True
+                                    break
         if written != end - start + 1:
             failed.set()
             raise ValueError("SIZE_MISMATCH")
@@ -340,7 +390,12 @@ def _download_ctr_multi_stream(req_url: str, content_path: Path, tmp_path: Path,
         return None
 
 
-def _download_single_fragment (
+def _download_single_fragment(*args):
+    with counted_transfer():
+        return _fetch_fragment(*args)
+
+
+def _fetch_fragment (
 cid :str ,
 expected_size :int ,
 output_dir :Path ,
@@ -407,40 +462,18 @@ aria2 =None ,
                             if advanced_logs and log_callback:
                                 log_callback(T_cb("log_frag_saved").format(cid, expected_size))
                             return True, 200
-                    try:
-                        downloaded_so_far = tmp_path.stat().st_size
-                    except OSError:
-                        downloaded_so_far = 0
-                    if downloaded_so_far > expected_size:
+                    status, written = _stream_resumable(req_url, tmp_path, expected_size, is_stopped_cb)
+                    if status == "STOPPED":
+                        return False, "STOPPED"
+                    if status == 416:
                         _safe_unlink(tmp_path)
-                        downloaded_so_far = 0
-                    headers = {}
-                    if downloaded_so_far > 0:
-                        headers["Range"] = f"bytes={downloaded_so_far}-"
-                    with SHARED_SESSION.get(
-                        req_url, headers=headers, stream=True, timeout=(8, 25), verify=_verify_tls_for_url(req_url)
-                    ) as r:
-                        if r.status_code == 416:
-                            _safe_unlink(tmp_path)
-                            downloaded_so_far = 0
-                            continue
-                        if r.status_code not in (200, 206):
-                            last_error = r.status_code
-                            if r.status_code == 404:
-                                break
-                            wait_before_retry(attempt, is_stopped_cb)
-                            continue
-                        mode = "ab" if r.status_code == 206 else "wb"
-                        if mode == "wb":
-                            downloaded_so_far = 0
-                        written = downloaded_so_far
-                        with open(tmp_path, mode, buffering=CHUNK_SIZE) as f:
-                            for chunk in r.iter_content(chunk_size=CHUNK_SIZE):
-                                if is_stopped_cb and is_stopped_cb():
-                                    return False, "STOPPED"
-                                if chunk:
-                                    f.write(chunk)
-                                    written += len(chunk)
+                        continue
+                    if status != 200:
+                        last_error = status
+                        if status == 404:
+                            break
+                        wait_before_retry(attempt, is_stopped_cb)
+                        continue
                     if expected_size > 0 and written != expected_size:
                         _safe_unlink(tmp_path)
                         last_error = "SIZE_MISMATCH"

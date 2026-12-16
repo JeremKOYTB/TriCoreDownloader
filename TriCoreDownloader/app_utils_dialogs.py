@@ -2431,6 +2431,57 @@ def wait_before_retry(attempt, is_stopped=None):
         time.sleep(0.05)
 
 
+STREAM_READ_SIZE = 128 * 1024
+SLOW_WINDOW = 2.0
+SLOW_MIN_RATE = 1024 * 1024
+SLOW_MIN_REMAINING = 1024 * 1024
+SLOW_MAX_RESTARTS = 2
+SLOW_TAIL_TRANSFERS = 4
+_transfer_lock = threading.Lock()
+_transfers = {"active": 0}
+
+
+class counted_transfer:
+    def __enter__(self):
+        with _transfer_lock:
+            _transfers["active"] += 1
+        return self
+
+    def __exit__(self, *args):
+        with _transfer_lock:
+            _transfers["active"] -= 1
+        return False
+
+
+class SlowWatch:
+    def __init__(self):
+        self.restarts = 0
+        self.start()
+
+    def start(self):
+        self.since = time.monotonic()
+        self.received = 0
+
+    def disable(self):
+        self.restarts = SLOW_MAX_RESTARTS
+
+    def should_restart(self, count: int, remaining: int) -> bool:
+        self.received += count
+        elapsed = time.monotonic() - self.since
+        if elapsed < SLOW_WINDOW:
+            return False
+        slow = (
+            self.received < SLOW_MIN_RATE * elapsed
+            and remaining > SLOW_MIN_REMAINING
+            and _transfers["active"] <= SLOW_TAIL_TRANSFERS
+            and self.restarts < SLOW_MAX_RESTARTS
+        )
+        self.start()
+        if slow:
+            self.restarts += 1
+        return slow
+
+
 class SocketAborter:
     def __init__(self):
         self._sockets = weakref.WeakSet()

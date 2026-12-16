@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 import requests
 
 from .switch_core import _write_bytes_fast
-from ..app_utils_dialogs import wait_before_retry
+from ..app_utils_dialogs import STREAM_READ_SIZE, SlowWatch, counted_transfer, wait_before_retry
 
 SUBPROCESS_FLAGS = {"creationflags": 0x08000000} if sys.platform == "win32" or os.name == "nt" else {}
 RE_ARIA_PCT = re.compile(r"\((\d+)%\)")
@@ -154,19 +154,28 @@ class WorkerOperations:
             }
             written = 0
             with _RANGE_SLOTS:
-                if not self.is_running:
-                    raise RuntimeError("STOPPED")
-                with self.http_session.get(url, headers=headers, stream=True, timeout=(8, 25)) as resp:
-                    if resp.status_code != 206:
-                        raise ValueError(f"HTTP {resp.status_code}")
-                    with open(out, "r+b", buffering=STREAM_CHUNK_SIZE) as f:
-                        f.seek(start)
-                        for chunk in resp.iter_content(STREAM_CHUNK_SIZE):
-                            if not self.is_running:
-                                raise RuntimeError("STOPPED")
-                            if chunk:
-                                f.write(chunk)
-                                written += len(chunk)
+                watch = SlowWatch()
+                slow = True
+                while slow:
+                    slow = False
+                    if not self.is_running:
+                        raise RuntimeError("STOPPED")
+                    headers["Range"] = f"bytes={start + written}-{end}"
+                    with self.http_session.get(url, headers=headers, stream=True, timeout=(8, 25)) as resp:
+                        if resp.status_code != 206:
+                            raise ValueError(f"HTTP {resp.status_code}")
+                        watch.start()
+                        with open(out, "r+b", buffering=STREAM_CHUNK_SIZE) as f:
+                            f.seek(start + written)
+                            for chunk in resp.iter_content(STREAM_READ_SIZE):
+                                if not self.is_running:
+                                    raise RuntimeError("STOPPED")
+                                if chunk:
+                                    f.write(chunk)
+                                    written += len(chunk)
+                                    if watch.should_restart(len(chunk), end - start + 1 - written):
+                                        slow = True
+                                        break
             if written != end - start + 1:
                 raise ValueError("SIZE_MISMATCH")
 
@@ -197,6 +206,10 @@ class WorkerOperations:
         return True
 
     def dlfile(self, url, out, fhash=None, force_requests=False, expected_size=None):
+        with counted_transfer():
+            self._fetch_file(url, out, fhash, force_requests, expected_size)
+
+    def _fetch_file(self, url, out, fhash=None, force_requests=False, expected_size=None):
         if not self.is_running:
             raise RuntimeError("STOPPED")
 
@@ -301,40 +314,48 @@ class WorkerOperations:
                     self.log_adv(self.T("log_dl_stream_done").format(fname_only, bytes_written))
                     return
 
-                with self.http_session.get(
-                    url,
-                    headers={"User-Agent": self.user_agent, "Accept-Encoding": "identity"},
-                    stream=True,
-                    timeout=(8, 25),
-                ) as resp:
-                    resp.raise_for_status()
+                h = hashlib.sha256() if fhash is not None else None
+                bytes_written = 0
+                watch = SlowWatch()
+                slow = True
+                while slow:
+                    slow = False
+                    headers = {"User-Agent": self.user_agent, "Accept-Encoding": "identity"}
+                    if bytes_written:
+                        headers["Range"] = f"bytes={bytes_written}-"
+                    with self.http_session.get(url, headers=headers, stream=True, timeout=(8, 25)) as resp:
+                        resp.raise_for_status()
+                        if bytes_written and resp.status_code != 206:
+                            watch.disable()
+                            h = hashlib.sha256() if fhash is not None else None
+                            bytes_written = 0
+                        watch.start()
+                        with open(out, "ab" if bytes_written else "wb", buffering=STREAM_CHUNK_SIZE) as f:
+                            for chunk in resp.iter_content(STREAM_READ_SIZE):
+                                if not self.is_running:
+                                    raise RuntimeError("STOPPED")
+                                if chunk:
+                                    if h is not None:
+                                        h.update(chunk)
+                                    f.write(chunk)
+                                    bytes_written += len(chunk)
+                                    if expected_size and watch.should_restart(
+                                        len(chunk), expected_size - bytes_written
+                                    ):
+                                        slow = True
+                                        break
 
-                    h = hashlib.sha256() if fhash is not None else None
-                    chunk_count = 0
-                    bytes_written = 0
+                if not self.is_running:
+                    raise RuntimeError("STOPPED")
 
-                    with open(out, "wb", buffering=STREAM_CHUNK_SIZE) as f:
-                        for chunk in resp.iter_content(STREAM_CHUNK_SIZE):
-                            if not self.is_running:
-                                raise RuntimeError("STOPPED")
-                            if chunk:
-                                if h is not None:
-                                    h.update(chunk)
-                                f.write(chunk)
-                                chunk_count += 1
-                                bytes_written += len(chunk)
+                if expected_size and bytes_written != expected_size:
+                    raise ValueError("HASH_MISMATCH")
 
-                    if not self.is_running:
-                        raise RuntimeError("STOPPED")
-
-                    if expected_size and bytes_written != expected_size:
+                if fhash is not None:
+                    computed = h.hexdigest()
+                    if computed != fhash.lower():
                         raise ValueError("HASH_MISMATCH")
-
-                    if fhash is not None:
-                        computed = h.hexdigest()
-                        if computed != fhash.lower():
-                            raise ValueError("HASH_MISMATCH")
-                        self._mark_verified(out)
+                    self._mark_verified(out)
 
                 self.log_adv(self.T("log_dl_stream_done").format(fname_only, bytes_written))
                 return

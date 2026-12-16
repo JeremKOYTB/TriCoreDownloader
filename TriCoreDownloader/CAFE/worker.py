@@ -48,6 +48,16 @@ PRIORITY_HEAVY_TIDS ={
 "000500301001600a","000500301001610a","000500301001620a",
 "000500101004a000","000500101004a100","000500101004a200",
 "0005001010047000","0005001010047100","0005001010047200",
+"000500101005a000","000500101005a100","000500101005a200",
+"0005001010062000","0005001010062100","0005001010062200",
+"0005001010044000","0005001010044100","0005001010044200",
+"0005001010048000","0005001010048100","0005001010048200",
+"0005001010049000","0005001010049100","0005001010049200",
+"000500101004b000","000500101004b100","000500101004b200",
+"000500101004c000","000500101004c100","000500101004c200",
+"000500101004d000","000500101004d100","000500101004d200",
+"000500301001300a","000500301001310a","000500301001320a",
+"000500301001500a","000500301001510a","000500301001520a",
 "000500101004e000","000500101004e100","000500101004e200",
 }
 def _fast_rmtree(target_dir: Path):
@@ -253,7 +263,10 @@ class CafeDownloaderWorker (QThread ):
             out_base =Path (out_base_str )
             self .region_dir =out_base /self .region
             if self .region_dir .exists ()and any (self .region_dir .iterdir ()):
-                if not self .prompt_overwrite (self .region ):
+                asked_at = time.monotonic()
+                overwrite = self.prompt_overwrite(self.region)
+                start_time += time.monotonic() - asked_at
+                if not overwrite:
                     self .log_signal .emit (f"\n[!] {self .T ('log_action_cancelled')}")
                     self .finished_signal .emit (False ,"CANCELLED")
                     return
@@ -339,6 +352,9 @@ class CafeDownloaderWorker (QThread ):
             shared_session =create_optimized_session ()
             self ._aborter .track (shared_session )
             self ._active_session =shared_session
+            prefetch_cancel = threading.Event()
+            prefetch_pool = None
+            prefetched = {}
             try :
                 get_default_cert (self .T ,log_cb ,session =shared_session )
                 if target_fw :
@@ -544,16 +560,43 @@ class CafeDownloaderWorker (QThread ):
                 ),
                 default =0 ,
                 )
+                def _partition_dir(kind):
+                    if kind == "NEW":
+                        base_dir = self.region_dir / "Dangerous_Titles"
+                        return base_dir / "NUS" if will_extract else base_dir
+                    return self.region_dir / "NUS" / kind if will_extract else self.region_dir / kind
+
+                def _prefetch_allowed():
+                    return self._is_running and not prefetch_cancel.is_set()
+
+                def _prefetch(folder, tid):
+                    try:
+                        download_title_files(
+                            tid,
+                            str(folder / tid),
+                            self.T,
+                            _prefetch_allowed,
+                            log_cb,
+                            title_versions.get(tid.lower()),
+                            shared_session=shared_session,
+                            aria2=aria2,
+                        )
+                    except Exception:
+                        pass
+
+                later_partitions = [kind for kind in title_types_list if tasks_per_partition[kind]][1:]
+                if later_partitions:
+                    prefetch_pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(2, dl_workers // 4))
+                    for kind in later_partitions:
+                        for tid in tasks_per_partition[kind]:
+                            prefetched[(kind, tid)] = prefetch_pool.submit(_prefetch, _partition_dir(kind), tid)
                 for title_type in title_types_list :
                     if not self ._is_running :
                         break
                     all_tids =tasks_per_partition [title_type ]
                     if not all_tids :
                         continue
-                    if title_type =="NEW":
-                        raw_dir =(self .region_dir /"Dangerous_Titles"/"NUS")if will_extract else (self .region_dir /"Dangerous_Titles")
-                    else :
-                        raw_dir =(self .region_dir /"NUS"/title_type )if will_extract else (self .region_dir /title_type )
+                    raw_dir =_partition_dir (title_type )
                     total_tids =len (all_tids )
                     display_cat =self .T ("lbl_folder_dangerous")if title_type =="NEW"else title_type
                     if title_type =="NEW":
@@ -589,6 +632,11 @@ class CafeDownloaderWorker (QThread ):
                             raise RuntimeError ("STOPPED")
                         work_dir =raw_dir /tid
                         t_label =str (tid ).strip ()
+                        early = prefetched.get((title_type, tid))
+                        if early is not None and not early.cancel():
+                            concurrent.futures.wait([early])
+                            if not self._is_running:
+                                raise RuntimeError("STOPPED")
                         if adv_logs :
                             self .debug_log (
                             self .T ("log_worker_dl_id_adv").format (t_label )
@@ -1001,6 +1049,9 @@ class CafeDownloaderWorker (QThread ):
                             self .log_signal .emit (f"\n[!] {self .extraction_warning }")
             finally :
                 self ._active_session =None
+                prefetch_cancel.set()
+                if prefetch_pool is not None:
+                    prefetch_pool.shutdown(wait=True, cancel_futures=True)
                 try :
                     shared_session .close ()
                 except Exception :
