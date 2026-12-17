@@ -2,7 +2,6 @@ import re
 import sys
 from PyQt6.QtGui import QPalette, QColor
 from PyQt6.QtCore import Qt
-
 if sys.platform == "darwin":
     BASE_FONT = "\".AppleSystemUIFont\", \"Helvetica Neue\", sans-serif"
     MONO_FONT = "Menlo, monospace"
@@ -113,12 +112,14 @@ QLabel#CardTitle {{ color: #212529; font-size: {FS_TITLE}; font-weight: 700; pad
 QLabel#DialogText {{ font-size: {FS_BASE}; color: #212529; line-height: 1.5; }}
 QLabel#HintText {{ font-size: {FS_HINT}; color: #6C757D; }}
 QFrame#SeparatorLine {{ border: none; border-top: 1px solid #CED4DA; margin: 4px 0px; }}
-QRadioButton, QCheckBox {{ font-size: {FS_BASE}; color: #212529; spacing: 8px; padding: 1px 2px 3px 2px; }}
+QRadioButton, QCheckBox {{ font-size: {FS_BASE}; color: #212529; spacing: 8px; padding: 3px 2px 3px 2px; }}
+QCheckBox[wrappedBox="true"] {{ padding: 1px 2px 3px 2px; }}
+QCheckBox[wrappedBox="true"]::indicator {{ margin-top: 1px; }}
 QRadioButton:checked {{ color: #7E57C2; font-weight: {FW_SEMI}; }}
-QRadioButton::indicator {{ width: 14px; height: 14px; border-radius: 8px; border: 2px solid #ADB5BD; background-color: transparent; margin-top: 1px; }}
+QRadioButton::indicator {{ width: 14px; height: 14px; border-radius: 8px; border: 2px solid #ADB5BD; background-color: transparent; margin-top: 2px; }}
 QRadioButton::indicator:unchecked:hover {{ border: 2px solid #7E57C2; }}
 QRadioButton::indicator::checked {{ border: 2px solid #ADB5BD; background-color: qradialgradient(cx:0.5, cy:0.5, radius:0.5, fx:0.5, fy:0.5, stop:0 #7E57C2, stop:0.55 #7E57C2, stop:0.65 transparent); }}
-QCheckBox::indicator {{ width: 14px; height: 14px; border-radius: 4px; border: 2px solid #ADB5BD; background-color: transparent; margin-top: 1px; }}
+QCheckBox::indicator {{ width: 14px; height: 14px; border-radius: 4px; border: 2px solid #ADB5BD; background-color: transparent; margin-top: 2px; }}
 QCheckBox::indicator:unchecked:hover {{ border: 2px solid #7E57C2; }}
 QCheckBox::indicator:checked {{ background-color: #7E57C2; border: 2px solid #7E57C2; image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23FFFFFF' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='20 6 9 17 4 12'/%3E%3C/svg%3E"); }}
 QLineEdit, QComboBox {{ background-color: #F8F9FA; border: 1px solid #CED4DA; border-radius: 8px; padding: 7px 12px 9px 12px; color: #212529; font-size: {FS_BASE}; min-height: 20px; }}
@@ -238,12 +239,14 @@ QLabel#CardTitle {{ color: #FFFFFF; font-size: {FS_TITLE}; font-weight: 700; pad
 QLabel#DialogText {{ font-size: {FS_BASE}; color: #E8E8E8; line-height: 1.5; }}
 QLabel#HintText {{ font-size: {FS_HINT}; color: #C0C0C8; }}
 QFrame#SeparatorLine {{ border: none; border-top: 1px solid #555560; margin: 4px 0px; }}
-QRadioButton, QCheckBox {{ font-size: {FS_BASE}; color: #E8E8E8; spacing: 8px; padding: 1px 2px 3px 2px; }}
+QRadioButton, QCheckBox {{ font-size: {FS_BASE}; color: #E8E8E8; spacing: 8px; padding: 3px 2px 3px 2px; }}
+QCheckBox[wrappedBox="true"] {{ padding: 1px 2px 3px 2px; }}
+QCheckBox[wrappedBox="true"]::indicator {{ margin-top: 1px; }}
 QRadioButton:checked {{ color: #C4A1FF; font-weight: {FW_SEMI}; }}
-QRadioButton::indicator {{ width: 14px; height: 14px; border-radius: 8px; border: 2px solid #8A8A95; background-color: transparent; margin-top: 1px; }}
+QRadioButton::indicator {{ width: 14px; height: 14px; border-radius: 8px; border: 2px solid #8A8A95; background-color: transparent; margin-top: 2px; }}
 QRadioButton::indicator:unchecked:hover {{ border: 2px solid #C4A1FF; }}
 QRadioButton::indicator::checked {{ border: 2px solid #8A8A95; background-color: qradialgradient(cx:0.5, cy:0.5, radius:0.5, fx:0.5, fy:0.5, stop:0 #C4A1FF, stop:0.55 #C4A1FF, stop:0.65 transparent); }}
-QCheckBox::indicator {{ width: 14px; height: 14px; border-radius: 4px; border: 2px solid #8A8A95; background-color: transparent; margin-top: 1px; }}
+QCheckBox::indicator {{ width: 14px; height: 14px; border-radius: 4px; border: 2px solid #8A8A95; background-color: transparent; margin-top: 2px; }}
 QCheckBox::indicator:unchecked:hover {{ border: 2px solid #C4A1FF; }}
 QCheckBox::indicator:checked {{ background-color: #C4A1FF; border: 2px solid #C4A1FF; image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%232B2B30' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='20 6 9 17 4 12'/%3E%3C/svg%3E"); }}
 QLineEdit, QComboBox {{ background-color: #32323A; border: 1px solid #555560; border-radius: 8px; padding: 7px 12px 9px 12px; color: #E8E8E8; font-size: {FS_BASE}; min-height: 20px; }}
@@ -363,12 +366,14 @@ QLabel#CardTitle {{ color: #FFFFFF; font-size: {FS_TITLE}; font-weight: 700; pad
 QLabel#DialogText {{ font-size: {FS_BASE}; color: #E0E0E0; line-height: 1.5; }}
 QLabel#HintText {{ font-size: {FS_HINT}; color: #757575; }}
 QFrame#SeparatorLine {{ border: none; border-top: 1px solid #333333; margin: 4px 0px; }}
-QRadioButton, QCheckBox {{ font-size: {FS_BASE}; color: #E0E0E0; spacing: 8px; padding: 1px 2px 3px 2px; }}
+QRadioButton, QCheckBox {{ font-size: {FS_BASE}; color: #E0E0E0; spacing: 8px; padding: 3px 2px 3px 2px; }}
+QCheckBox[wrappedBox="true"] {{ padding: 1px 2px 3px 2px; }}
+QCheckBox[wrappedBox="true"]::indicator {{ margin-top: 1px; }}
 QRadioButton:checked {{ color: #C4A1FF; font-weight: {FW_SEMI}; }}
-QRadioButton::indicator {{ width: 14px; height: 14px; border-radius: 8px; border: 2px solid #616161; background-color: transparent; margin-top: 1px; }}
+QRadioButton::indicator {{ width: 14px; height: 14px; border-radius: 8px; border: 2px solid #616161; background-color: transparent; margin-top: 2px; }}
 QRadioButton::indicator:unchecked:hover {{ border: 2px solid #C4A1FF; }}
 QRadioButton::indicator::checked {{ border: 2px solid #616161; background-color: qradialgradient(cx:0.5, cy:0.5, radius:0.5, fx:0.5, fy:0.5, stop:0 #C4A1FF, stop:0.55 #C4A1FF, stop:0.65 transparent); }}
-QCheckBox::indicator {{ width: 14px; height: 14px; border-radius: 4px; border: 2px solid #616161; background-color: transparent; margin-top: 1px; }}
+QCheckBox::indicator {{ width: 14px; height: 14px; border-radius: 4px; border: 2px solid #616161; background-color: transparent; margin-top: 2px; }}
 QCheckBox::indicator:unchecked:hover {{ border: 2px solid #C4A1FF; }}
 QCheckBox::indicator:checked {{ background-color: #C4A1FF; border: 2px solid #616161; image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000000' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='20 6 9 17 4 12'/%3E%3C/svg%3E"); }}
 QLineEdit, QComboBox {{ background-color: #000000; border: 1px solid #333333; border-radius: 8px; padding: 7px 12px 9px 12px; color: #E0E0E0; font-size: {FS_BASE}; min-height: 20px; }}

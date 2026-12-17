@@ -771,6 +771,9 @@ class DownloadManagerMixin :
             if hasattr(self, "symbol_reset_timer"):
                 self.symbol_reset_timer.stop()
             self.spinner_idx = 0
+            from .app_utils_dialogs import reset_transfer_stats
+            reset_transfer_stats()
+            self._stats_samples = []
             self.spinner_timer.start(100)
             if hasattr(self.btn_action, "set_busy_motion"):
                 self.btn_action.set_busy_motion(True)
@@ -1755,6 +1758,7 @@ class Aria2Downloader:
             if not is_running():
                 return None
         process = None
+        growth = None
         code = -1
         done = False
         try:
@@ -1771,9 +1775,11 @@ class Aria2Downloader:
                 stderr=subprocess.DEVNULL,
                 **SUBPROCESS_FLAGS,
             )
+            growth = net_security.GrowthCounter(lambda: os.path.getsize(partial))
             while process.poll() is None:
                 if not is_running():
                     return None
+                growth.poll()
                 time.sleep(0.05)
             code = process.returncode
             if not is_running():
@@ -1781,6 +1787,7 @@ class Aria2Downloader:
             if code == 0:
                 actual = os.path.getsize(partial)
                 if actual > 0 and (size is None or actual == size):
+                    growth.settle(actual)
                     os.replace(partial, destination)
                     done = True
         except OSError as error:
@@ -1790,6 +1797,8 @@ class Aria2Downloader:
                 process.kill()
                 process.wait()
             if not done:
+                if growth is not None:
+                    growth.rollback()
                 _remove(partial)
             _remove(control)
             self._slots.release()

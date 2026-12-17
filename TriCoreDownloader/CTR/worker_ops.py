@@ -25,7 +25,7 @@ from .core_3ds import (
 )
 from ..config import SAFE_TCP_RCVBUF, format_title_label
 from ..app_downloader import load_title_csv
-from ..app_utils_dialogs import STREAM_READ_SIZE, SlowWatch, SocketAborter, counted_transfer, wait_before_retry
+from ..app_utils_dialogs import add_transfer_bytes, STREAM_READ_SIZE, SlowWatch, SocketAborter, counted_transfer, wait_before_retry
 CDNS = [
     "http://nus.cdn.c.shop.nintendowifi.net/ccs/download",
     "https://nus.cdn.c.shop.nintendowifi.net/ccs/download",
@@ -203,6 +203,15 @@ adv_logs =False ,
                 return None ,str (e )
         wait_before_retry (attempt ,is_stopped_cb )
     return None ,"TIMEOUT"
+def fetch_tmd_bytes (title_id ,version ,is_stopped_cb =None ):
+    suffix =f"/tmd.{version }"if version is not None else "/tmd"
+    for cdn in _get_ordered_cdns ():
+        data ,status =download_in_memory (f"{cdn }/{title_id }{suffix }",is_stopped_cb ,2 )
+        if status ==200 and data :
+            return data
+        if is_stopped_cb and is_stopped_cb ():
+            break
+    return None
 CVER_TITLE_IDS = {
     "EUR": "000400DB00017102",
     "JPN": "000400DB00017202",
@@ -305,6 +314,7 @@ def _stream_resumable(req_url: str, tmp_path: Path, expected_size: int, is_stopp
                     if chunk:
                         f.write(chunk)
                         written += len(chunk)
+                        add_transfer_bytes(len(chunk))
                         if host not in _CTR_RANGE_UNSUPPORTED and watch.should_restart(
                             len(chunk), expected_size - written
                         ):
@@ -360,6 +370,7 @@ def _download_ctr_multi_stream(req_url: str, content_path: Path, tmp_path: Path,
                             if chunk:
                                 f.write(chunk)
                                 written += len(chunk)
+                                add_transfer_bytes(len(chunk))
                                 if watch.should_restart(len(chunk), end - start + 1 - written):
                                     slow = True
                                     break
@@ -442,6 +453,7 @@ aria2 =None ,
                         continue
                     data = r.content
                     written = len(data)
+                    add_transfer_bytes(written)
                     if expected_size > 0 and written != expected_size:
                         last_error = "SIZE_MISMATCH"
                         wait_before_retry(attempt, is_stopped_cb)

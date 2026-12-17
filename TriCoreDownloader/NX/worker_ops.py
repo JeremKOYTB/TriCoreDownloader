@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 import requests
 
 from .switch_core import _write_bytes_fast
-from ..app_utils_dialogs import STREAM_READ_SIZE, SlowWatch, counted_transfer, wait_before_retry
+from ..app_utils_dialogs import GrowthCounter, add_transfer_bytes, STREAM_READ_SIZE, SlowWatch, counted_transfer, wait_before_retry
 
 SUBPROCESS_FLAGS = {"creationflags": 0x08000000} if sys.platform == "win32" or os.name == "nt" else {}
 RE_ARIA_PCT = re.compile(r"\((\d+)%\)")
@@ -173,6 +173,7 @@ class WorkerOperations:
                                 if chunk:
                                     f.write(chunk)
                                     written += len(chunk)
+                                    add_transfer_bytes(len(chunk))
                                     if watch.should_restart(len(chunk), end - start + 1 - written):
                                         slow = True
                                         break
@@ -258,6 +259,7 @@ class WorkerOperations:
                 **SUBPROCESS_FLAGS,
             )
             self._register_proc(proc)
+            growth = GrowthCounter(lambda: os.path.getsize(out))
 
             try:
                 while proc.poll() is None:
@@ -265,14 +267,17 @@ class WorkerOperations:
                         proc.kill()
                         proc.wait()
                         raise RuntimeError("STOPPED")
+                    growth.poll()
                     time.sleep(0.05)
 
                 if proc.returncode != 0:
                     raise RuntimeError(self.T("err_nx_aria_code").format(proc.returncode))
+                growth.settle(None)
                 if fhash:
                     self._mark_verified(out)
                 return
             except Exception as e:
+                growth.rollback()
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait()
@@ -303,6 +308,7 @@ class WorkerOperations:
                     resp.raise_for_status()
                     data = resp.content
                     bytes_written = len(data)
+                    add_transfer_bytes(bytes_written)
                     if expected_size and bytes_written != expected_size:
                         raise ValueError("HASH_MISMATCH")
                     if fhash is not None:
@@ -339,6 +345,7 @@ class WorkerOperations:
                                         h.update(chunk)
                                     f.write(chunk)
                                     bytes_written += len(chunk)
+                                    add_transfer_bytes(len(chunk))
                                     if expected_size and watch.should_restart(
                                         len(chunk), expected_size - bytes_written
                                     ):
@@ -468,6 +475,20 @@ class WorkerOperations:
                 )
                 self._register_proc(proc)
 
+                def _batch_bytes():
+                    total_now = 0
+                    for _, dirc, fname, _ in dltable:
+                        full_p = os.path.join(dirc, fname)
+                        try:
+                            size_now = os.path.getsize(full_p)
+                        except OSError:
+                            continue
+                        exp_now = self.expected_sizes.get(full_p, 0) if hasattr(self, "expected_sizes") else 0
+                        total_now += min(size_now, exp_now) if exp_now else size_now
+                    return total_now
+
+                growth = GrowthCounter(_batch_bytes, interval=1.0)
+
                 try:
                     last_pct = 0
                     for line in proc.stdout:
@@ -475,6 +496,7 @@ class WorkerOperations:
                             proc.kill()
                             proc.wait()
                             raise RuntimeError("STOPPED")
+                        growth.poll()
 
                         if adv and "Download complete:" in line:
                             self.log_adv(line.strip(), raw=True)
@@ -492,6 +514,10 @@ class WorkerOperations:
                         raise RuntimeError("STOPPED")
                     if proc.returncode != 0:
                         raise RuntimeError(self.T("err_nx_aria_code").format(proc.returncode))
+                    growth.settle(None)
+                except Exception:
+                    growth.rollback()
+                    raise
                 finally:
                     self._unregister_proc(proc)
                     if proc.poll() is None:

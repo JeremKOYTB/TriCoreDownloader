@@ -244,7 +244,9 @@ class UiThemeLocaleMixin:
     def update_dl_mode_label(self):
         if not hasattr(self, "lbl_dl_mode"):
             return
-        self.lbl_dl_mode.setText(self.T("lbl_mode_aria") if self.config.get("use_aria2c", False) else self.T("lbl_mode_normal"))
+        from .app_downloader import find_aria2c
+        aria_ready = bool(self.config.get("use_aria2c", False)) and bool(find_aria2c(self.config.get("aria2c_path", "")))
+        self.lbl_dl_mode.setText(self.T("lbl_mode_aria") if aria_ready else self.T("lbl_mode_normal"))
 
     def _current_dpr(self):
         try:

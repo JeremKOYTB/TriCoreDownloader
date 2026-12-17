@@ -9,10 +9,10 @@ import subprocess
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QProgressBar,
     QComboBox, QLineEdit, QMenu, QMessageBox, QWidget,
-    QGraphicsOpacityEffect, QApplication, QScrollArea, QFrame, QWidgetAction
+    QGraphicsOpacityEffect, QApplication, QScrollArea, QFrame, QWidgetAction, QSizePolicy
 )
 from PyQt6.QtCore import (
-    QTimer, pyqtSignal, Qt, QPoint, QSize, QRectF, QEvent, QRect
+    QTimer, pyqtSignal, Qt, QPoint, QSize, QRectF, QEvent, QRect, QVariantAnimation, QEasingCurve
 )
 from PyQt6.QtGui import QRegion, QIcon, QAction, QBrush, QColor, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 from .config import APPDATA_DIR, save_config, _T, get_mac_app_bundle_path, build_clean_subprocess_env
@@ -2094,3 +2094,94 @@ class JoyConButton(WelcomeConsoleButton):
             self.RADIUS - inset,
         )
         painter.end()
+
+
+class StatusSwap(QWidget):
+
+    DURATION_MS = 260
+    MIN_HEIGHT = 30
+
+    def __init__(self, main_label, stats_label, parent=None):
+        super().__init__(parent)
+        self._main = main_label
+        self._stats = stats_label
+        self._progress = 0.0
+        self._target = False
+        for lbl in (main_label, stats_label):
+            lbl.setParent(self)
+            lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            lbl.show()
+        self._anim = QVariantAnimation(self)
+        self._anim.setDuration(self.DURATION_MS)
+        self._anim.setEasingCurve(QEasingCurve.Type.InOutCubic)
+        self._anim.valueChanged.connect(self._on_anim)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self._layout_children()
+
+    def _line_height(self, label):
+        return max(label.sizeHint().height(), label.fontMetrics().height() + 2)
+
+    def sizeHint(self):
+        w = max(self._main.sizeHint().width(), self._stats.sizeHint().width(), 1)
+        h = max(self.MIN_HEIGHT, self._line_height(self._main) + self._line_height(self._stats))
+        return QSize(w, h)
+
+    def minimumSizeHint(self):
+        return self.sizeHint()
+
+    def event(self, event):
+        if event.type() == QEvent.Type.LayoutRequest:
+            self._fit_width()
+            self._layout_children()
+        return super().event(event)
+
+    def _fit_width(self):
+        want = self._main.sizeHint().width()
+        if self._target or self._progress > 0.0:
+            want = max(want, self._stats.sizeHint().width(), self.minimumWidth())
+        if want != self.minimumWidth():
+            self.setMinimumWidth(want)
+
+    def stats_shown(self):
+        return self._target
+
+    def set_stats_shown(self, shown):
+        shown = bool(shown)
+        if shown == self._target:
+            return
+        self._target = shown
+        self._fit_width()
+        self._anim.stop()
+        if not self.isVisible():
+            self._progress = 1.0 if shown else 0.0
+            self._layout_children()
+            return
+        self._anim.setStartValue(self._progress)
+        self._anim.setEndValue(1.0 if shown else 0.0)
+        self._anim.start()
+
+    def _on_anim(self, value):
+        self._progress = float(value)
+        if not self._target and self._progress == 0.0:
+            self._fit_width()
+        self._layout_children()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._layout_children()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._layout_children()
+
+    def _layout_children(self):
+        w, h = self.width(), self.height()
+        h_main = self._line_height(self._main)
+        h_stats = self._line_height(self._stats)
+        p = self._progress
+        rest_y = (h - h_main) / 2.0
+        pair_y = (h - (h_main + h_stats)) / 2.0
+        main_y = rest_y + (pair_y - rest_y) * p
+        stats_y = h + (pair_y + h_main - h) * p
+        self._main.setGeometry(0, round(main_y), w, h_main)
+        self._stats.setGeometry(0, round(stats_y), w, h_stats)

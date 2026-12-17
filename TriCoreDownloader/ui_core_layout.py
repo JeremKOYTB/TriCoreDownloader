@@ -658,6 +658,7 @@ class FirmwareAppUI (QMainWindow ,UiTabsMixin ,UiTabsSettingsMixin ,RainbowModeM
         self .apply_window_constraints ()
         self .center_on_screen ()
         self .retranslate_ui ()
+        QTimer .singleShot (1200 ,lambda :hasattr (self ,"check_aria2c_missing")and self .check_aria2c_missing ())
 
         app =QApplication .instance ()
         if app :

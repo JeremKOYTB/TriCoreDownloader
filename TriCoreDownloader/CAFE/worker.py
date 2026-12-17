@@ -40,7 +40,10 @@ from .worker_ops import (
     DolphinSharedState,
     pack_title_wad,
     clear_manifest_cache,
+    fetch_tmd_bytes,
 )
+from ..app_utils_dialogs import reset_transfer_stats, begin_extract_phase, add_extract_bytes, set_transfer_phase
+from ..disk_space import estimate_total_size, required_bytes, ensure_free_space
 PRIORITY_HEAVY_TIDS ={
 "0005001010040000","0005001010040100","0005001010040200",
 "000500301001200a","000500301001210a","000500301001220a",
@@ -547,6 +550,33 @@ class CafeDownloaderWorker (QThread ):
                     dl_workers ,vr_workers ,ex_workers
                     )
                     )
+                size_items =[
+                (tid ,title_versions .get (str (tid ).lower ()))
+                for kind in title_types_list for tid in tasks_per_partition [kind ]
+                ]
+                size_stats ={}
+                total_bytes ,unknown_sizes =estimate_total_size (
+                size_items ,
+                lambda item :fetch_tmd_bytes (shared_session ,item [0 ],item [1 ],self .is_running ),
+                dl_workers ,
+                lambda :not self ._is_running ,
+                size_stats ,
+                )
+                if not self ._is_running :
+                    raise RuntimeError ("STOPPED")
+                reset_transfer_stats (total_bytes ,size_stats .get ("content",0 )if will_extract else 0 )
+                content_by_tid ={
+                str (item [0 ]):pair [1 ]for item ,pair in zip (size_items ,size_stats .get ("items",[]))
+                }
+                if total_bytes >0 :
+                    needed =required_bytes (total_bytes ,1 if will_extract else 0 )
+                    if adv_logs :
+                        self .debug_log (
+                        self .T ("log_disk_estimate").format (
+                        f"{total_bytes /1024 **3:.2f}",f"{needed /1024 **3:.2f}",unknown_sizes
+                        )
+                        )
+                    ensure_free_space (self .region_dir ,needed ,self .T )
                 dolphin_shared_state =None
                 if will_extract and dolphin_layout :
                     wii_dest =self .region_dir /"Extracted"/"slccmpt01"
@@ -590,6 +620,8 @@ class CafeDownloaderWorker (QThread ):
                     for kind in later_partitions:
                         for tid in tasks_per_partition[kind]:
                             prefetched[(kind, tid)] = prefetch_pool.submit(_prefetch, _partition_dir(kind), tid)
+                skipped_by_kind ={}
+                set_transfer_phase ("download")
                 for title_type in title_types_list :
                     if not self ._is_running :
                         break
@@ -609,7 +641,7 @@ class CafeDownloaderWorker (QThread ):
                         self .debug_log (msg_found .strip ())
                     else :
                         self .log_signal .emit (f"\n{msg_found }")
-                    skipped_tids =set ()
+                    skipped_tids =skipped_by_kind .setdefault (title_type ,set ())
                     if title_type =="NEW":
                         msg_dl_adv =self .T ("log_phase1_adv_dangerous").strip ()
                         msg_dl_norm =self .T ("log_phase1_norm_dangerous").strip ().ljust (label_width )
@@ -721,6 +753,17 @@ class CafeDownloaderWorker (QThread ):
                         )
                     if not self ._is_running :
                         break
+                set_transfer_phase ("verify")
+                for title_type in title_types_list :
+                    if not self ._is_running :
+                        break
+                    all_tids =tasks_per_partition [title_type ]
+                    if not all_tids :
+                        continue
+                    raw_dir =_partition_dir (title_type )
+                    total_tids =len (all_tids )
+                    display_cat =self .T ("lbl_folder_dangerous")if title_type =="NEW"else title_type
+                    skipped_tids =skipped_by_kind .setdefault (title_type ,set ())
                     if title_type =="NEW":
                         msg_vr_adv =self .T ("log_phase2_adv_dangerous").strip ()
                         msg_vr_norm =self .T ("log_phase2_norm_dangerous").strip ().ljust (label_width )
@@ -801,6 +844,17 @@ class CafeDownloaderWorker (QThread ):
                         )
                     if not self ._is_running :
                         break
+                set_transfer_phase ("extract"if will_extract else "busy")
+                for title_type in title_types_list :
+                    if not self ._is_running :
+                        break
+                    all_tids =tasks_per_partition [title_type ]
+                    if not all_tids :
+                        continue
+                    raw_dir =_partition_dir (title_type )
+                    total_tids =len (all_tids )
+                    display_cat =self .T ("lbl_folder_dangerous")if title_type =="NEW"else title_type
+                    skipped_tids =skipped_by_kind .setdefault (title_type ,set ())
                     if not will_extract :
                         if adv_logs :
                             if title_type =="NEW":
@@ -827,11 +881,23 @@ class CafeDownloaderWorker (QThread ):
                             self ._last_replace_str =init_ex_str
                             self .log_signal .emit (init_ex_str )
                         completed_ex =0
+                        def _count_extracted (tid ):
+                            total =content_by_tid .get (str (tid ),0 )
+                            if total <=0 :
+                                try :
+                                    for entry in os .scandir (raw_dir /tid ):
+                                        if entry .name .lower ().endswith (".app"):
+                                            total +=entry .stat ().st_size
+                                except OSError :
+                                    pass
+                            add_extract_bytes (total )
                         def _extract_task (tid ):
                             nonlocal completed_ex ,global_current_step
                             if not self ._is_running :
                                 raise RuntimeError ("STOPPED")
+                            begin_extract_phase ()
                             if tid in skipped_tids :
+                                _count_extracted (tid )
                                 with self ._step_lock :
                                     completed_ex +=1
                                     global_current_step +=w_ex
@@ -966,6 +1032,7 @@ class CafeDownloaderWorker (QThread ):
                                 log_cb ,
                                 keys_dict =keys_dict ,
                                 )
+                            _count_extracted (tid )
                             with self ._step_lock :
                                 completed_ex +=1
                                 global_current_step +=w_ex

@@ -20,6 +20,7 @@ CIA_HEADER_SIZE = 0x2020
 PADDING_ALIGNMENT = 64
 PAD_ZEROS = b"\x00" * PADDING_ALIGNMENT
 IO_BUFFER_SIZE = 4 * 1024 * 1024
+HASH_READ_SIZE = 1024 * 1024
 
 STRUCT_BE_I = struct.Struct(">I")
 STRUCT_LE_I = struct.Struct("<I")
@@ -325,14 +326,22 @@ def hash_content_file(path: Path, title_key: bytes, index: int, encrypted: bool,
     if encrypted:
         iv = STRUCT_BE_H.pack(index) + bytes(14)
         decryptor = Cipher(algorithms.AES(title_key), modes.CBC(iv)).decryptor()
-    with open(path, "rb") as f:
+    buf = bytearray(HASH_READ_SIZE)
+    view = memoryview(buf)
+    out = bytearray(HASH_READ_SIZE + 15) if decryptor is not None else None
+    out_view = memoryview(out) if out is not None else None
+    with open(path, "rb", buffering=0) as f:
         while True:
             if is_stopped_cb and is_stopped_cb():
                 return None
-            chunk = f.read(IO_BUFFER_SIZE)
-            if not chunk:
+            n = f.readinto(view)
+            if not n:
                 break
-            sha.update(decryptor.update(chunk) if decryptor else chunk)
+            if decryptor is not None:
+                written = decryptor.update_into(view[:n], out)
+                sha.update(out_view[:written])
+            else:
+                sha.update(view[:n])
     if decryptor is not None:
         sha.update(decryptor.finalize())
     return sha.digest()

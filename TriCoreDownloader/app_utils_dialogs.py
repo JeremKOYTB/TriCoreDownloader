@@ -24,7 +24,7 @@ from PyQt6.QtCore import (QEventLoop,
     QObject, QEvent, Qt, QThread, QPoint, QPropertyAnimation,
     QAbstractNativeEventFilter, QTimer, QRect, QRectF, QPointF, pyqtSignal, QUrl
 )
-from PyQt6.QtGui import QClipboard, QDesktopServices, QColor, QCursor, QFontDatabase, QGuiApplication, QPainter, QRegion, QImage, QPixmap
+from PyQt6.QtGui import QClipboard, QDesktopServices, QColor, QCursor, QFontDatabase, QGuiApplication, QPainter, QPainterPath, QRegion, QImage, QPixmap
 from urllib3.connection import HTTPConnection, HTTPSConnection
 from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
 
@@ -1488,9 +1488,33 @@ _REVEAL_MS = 600
 _QWIDGETSIZE_MAX = 16777215
 
 
+def _split_radio_indicator(pix):
+    dpr = max(1.0, float(pix.devicePixelRatio()))
+    w = pix.width() / dpr
+    h = pix.height() / dpr
+    cut = min(w, h) / 2.0 - 2.5
+    disc = QPainterPath()
+    disc.addEllipse(QPointF(w / 2.0, h / 2.0), cut, cut)
+    frame = QPainterPath()
+    frame.addRect(QRectF(0, 0, w, h))
+    parts = []
+    for region in (frame.subtracted(disc), disc):
+        out = QPixmap(pix.size())
+        out.setDevicePixelRatio(dpr)
+        out.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(out)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setClipPath(region)
+        painter.drawPixmap(0, 0, pix)
+        painter.end()
+        parts.append(out)
+    return parts[0], parts[1]
+
+
 class _PopOverlay(QWidget):
-    def __init__(self, parent, bg, pix, zone_center, checked):
+    def __init__(self, parent, bg, pix, zone_center, checked, ring=None):
         super().__init__(parent)
+        self._ring = ring
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
         self._bg = bg
@@ -1521,6 +1545,17 @@ class _PopOverlay(QWidget):
         dpr = max(1.0, float(self._pix.devicePixelRatio()))
         lw = self._pix.width() / dpr
         lh = self._pix.height() / dpr
+        if self._ring is not None:
+            painter.drawPixmap(QPointF(self._center.x() - lw / 2.0, self._center.y() - lh / 2.0), self._ring)
+            p = self._p
+            c1 = 1.70158
+            q = p - 1.0
+            sc = max(0.0, 1.0 + (c1 + 1.0) * q * q * q + c1 * q * q)
+            tw = lw * sc
+            th = lh * sc
+            painter.drawPixmap(QRectF(self._center.x() - tw / 2.0, self._center.y() - th / 2.0, tw, th), self._pix, QRectF(self._pix.rect()))
+            painter.end()
+            return
         sc = self._scale()
         tw = lw * sc
         th = lh * sc
@@ -1622,7 +1657,10 @@ def _toggle_pop(widget, checked):
         pix = QPixmap.fromImage(src_img.copy(QRect(dev[0], dev[1], dev[2], dev[3])))
         pix.setDevicePixelRatio(dpr)
         center = QPointF(exact.center().x() - ax, exact.center().y() - ay)
-        ov = _PopOverlay(parent, bg, pix, center, checked)
+        ring = None
+        if isinstance(widget, QRadioButton):
+            ring, pix = _split_radio_indicator(pix)
+        ov = _PopOverlay(parent, bg, pix, center, checked, ring)
         ov.setGeometry(QRect(widget.mapTo(parent, area.topLeft()), area.size()))
         ov.show()
         ov.raise_()
@@ -2159,6 +2197,18 @@ def animate_drawer(drawer, items, show, inner=None):
     _drawer_tween(drawer, st, 0)
 
 
+def _settle_widget_tree(root):
+    try:
+        for child in root.findChildren(QWidget):
+            if child.isVisibleTo(root):
+                child.ensurePolished()
+        for layout in root.findChildren(QLayout):
+            layout.activate()
+        QApplication.sendPostedEvents(None, QEvent.Type.LayoutRequest)
+    except Exception:
+        pass
+
+
 def crossfade(target, change, duration=220, zones=(), hole=None):
     if _motion_state.get("instant") or _motion_state.get("low"):
         change()
@@ -2195,6 +2245,7 @@ def crossfade(target, change, duration=220, zones=(), hole=None):
         if overlay is not None:
             overlay.hide()
             QApplication.sendPostedEvents(None, QEvent.Type.LayoutRequest)
+            _settle_widget_tree(target)
             overlay.setUnderlay(top.grab(area))
             if zones:
                 overlay.set_zones([QRect(z.mapTo(target, QPoint(0, 0)), z.size()) for z in zones if z.isVisible()])
@@ -2451,6 +2502,88 @@ class counted_transfer:
         with _transfer_lock:
             _transfers["active"] -= 1
         return False
+
+
+_stats_lock = threading.Lock()
+_stats = {"done": 0, "total": 0, "ext_done": 0, "ext_total": 0, "ext_start": 0.0, "phase": ""}
+
+
+def reset_transfer_stats(total=0, extract_total=0):
+    with _stats_lock:
+        _stats["done"] = 0
+        _stats["total"] = max(0, int(total))
+        _stats["ext_done"] = 0
+        _stats["ext_total"] = max(0, int(extract_total))
+        _stats["ext_start"] = 0.0
+        _stats["phase"] = ""
+
+
+def set_transfer_phase(phase):
+    with _stats_lock:
+        _stats["phase"] = phase
+
+
+def transfer_phase():
+    with _stats_lock:
+        return _stats["phase"]
+
+
+def begin_extract_phase(total=None):
+    with _stats_lock:
+        _stats["phase"] = "extract"
+        if total is not None:
+            _stats["ext_total"] = max(0, int(total))
+        if not _stats["ext_start"]:
+            _stats["ext_start"] = time.monotonic()
+
+
+def add_extract_bytes(count):
+    with _stats_lock:
+        _stats["ext_done"] += count
+
+
+def extract_snapshot():
+    with _stats_lock:
+        return _stats["ext_done"], _stats["ext_total"], _stats["ext_start"]
+
+
+def add_transfer_bytes(count):
+    with _stats_lock:
+        _stats["done"] += count
+
+
+class GrowthCounter:
+    def __init__(self, measure, interval=0.25):
+        self._measure = measure
+        self._interval = interval
+        self._next = 0.0
+        self.counted = 0
+
+    def poll(self):
+        now = time.monotonic()
+        if now < self._next:
+            return
+        self._next = now + self._interval
+        self.settle(None)
+
+    def settle(self, final):
+        try:
+            current = int(self._measure() if final is None else final)
+        except OSError:
+            return
+        if current != self.counted:
+            add_transfer_bytes(current - self.counted)
+            self.counted = current
+
+    def rollback(self):
+        if self.counted:
+            add_transfer_bytes(-self.counted)
+            self.counted = 0
+
+
+def transfer_snapshot():
+    with _stats_lock:
+        return _stats["done"], _stats["total"]
 
 
 class SlowWatch:

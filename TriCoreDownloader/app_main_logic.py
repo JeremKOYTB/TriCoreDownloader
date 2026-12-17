@@ -412,6 +412,10 @@ class FirmwareApp(DownloadManagerMixin, FirmwareAppUI, UiInteractionsMixin):
 
         self.spinner_timer = QTimer(self)
         self.spinner_timer.timeout.connect(self._step_spinner)
+        self.stats_timer = QTimer(self)
+        self.stats_timer.timeout.connect(self._refresh_transfer_stats)
+        self.stats_timer.start(500)
+        self._stats_samples = []
         self.symbol_reset_timer = QTimer(self)
         self.symbol_reset_timer.setSingleShot(True)
         self.symbol_reset_timer.timeout.connect(self.update_dl_mode_label)

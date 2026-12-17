@@ -47,7 +47,7 @@ from .switch_core import (
 from .worker_ops import WorkerOperations
 from ..app_downloader import find_aria2c
 from .. import app_utils_dialogs as net_security
-from ..app_utils_dialogs import SocketAborter
+from ..app_utils_dialogs import SocketAborter, reset_transfer_stats, begin_extract_phase, add_extract_bytes, set_transfer_phase
 
 try:
     from ..config import APPDATA_DIR, IS_STORE_PYTHON, SAFE_TCP_RCVBUF, get_title_name, is_macos_apple_silicon
@@ -660,6 +660,13 @@ class DownloaderWorker(QThread, WorkerOperations):
             self.log("")
             self.update_text_progress(0, total_ncas, self.T("log_extracting_nx"), is_first=True)
 
+        def _nca_size(path):
+            try:
+                return os.path.getsize(path)
+            except OSError:
+                return 0
+
+        begin_extract_phase(sum(_nca_size(p) for paths in grouped.values() for p in paths))
         progress_lock = threading.Lock()
         done_ncas = 0
         total_files_extracted = 0
@@ -670,6 +677,7 @@ class DownloaderWorker(QThread, WorkerOperations):
         def _extract_title_group(tid, nca_list):
             nonlocal done_ncas, total_files_extracted
             if tid == "0100000000000801" and not extract_err_msg:
+                add_extract_bytes(sum(_nca_size(p) for p in nca_list))
                 with progress_lock:
                     done_ncas += len(nca_list)
                     cur_done = done_ncas
@@ -720,6 +728,7 @@ class DownloaderWorker(QThread, WorkerOperations):
                 else:
                     group_failures.append((os.path.basename(nca_path), err_msg))
 
+                add_extract_bytes(_nca_size(nca_path))
                 with progress_lock:
                     done_ncas += 1
                     total_files_extracted += count
@@ -772,6 +781,7 @@ class DownloaderWorker(QThread, WorkerOperations):
             self._active_executor = None
             ex.shutdown(wait=True, cancel_futures=True)
 
+        set_transfer_phase("busy")
         return len(grouped), total_files_extracted, failures
 
     def _remove_outputs(self, outputs):
@@ -1186,8 +1196,11 @@ class DownloaderWorker(QThread, WorkerOperations):
             self.log_adv(self.T("log_adv_banner_dl"), raw=True)
             self.log_adv("==================================================", raw=True)
 
+            reset_transfer_stats(sum(self.expected_sizes.values()))
             self._check_disk_space()
+            set_transfer_phase("download")
             self.dlfiles(self.update_dls)
+            set_transfer_phase("verify")
 
             if not self.is_running:
                 raise RuntimeError("STOPPED")
@@ -1293,6 +1306,7 @@ class DownloaderWorker(QThread, WorkerOperations):
             fw_identity_line = self._resolve_firmware_identity(ver_raw, ver_string_simple)
 
             self.log_adv("\n==================================================", raw=True)
+            set_transfer_phase("busy")
             self.log_adv(self.T("log_adv_banner_pack"), raw=True)
             self.log_adv("==================================================", raw=True)
             self.log_adv(self.T("log_compressing_zip"))

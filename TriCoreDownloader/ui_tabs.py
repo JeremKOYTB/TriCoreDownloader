@@ -6,7 +6,7 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtCore import Qt
 from PyQt6 .QtGui import QTextOption
-from .custom_widgets import CustomConsoleSelector ,RoundedProgressBar ,BouncePushButton
+from .custom_widgets import CustomConsoleSelector ,RoundedProgressBar ,BouncePushButton ,StatusSwap
 
 SCROLLBAR_CSS ="""
 QScrollArea {
@@ -69,6 +69,7 @@ class UiTabsMixin :
     def create_wrapped_checkbox (self ,chk_obj ,text ,indent =0 ):
         chk_obj .setText ("")
         chk_obj .setFixedSize (22 ,22 )
+        chk_obj .setProperty ("wrappedBox",True )
         lbl =QLabel (text )
         lbl .setWordWrap (True )
 
@@ -79,6 +80,7 @@ class UiTabsMixin :
 
         lbl .mousePressEvent =on_label_click
         lbl .setSizePolicy (QSizePolicy .Policy .Expanding ,QSizePolicy .Policy .Minimum )
+        lbl .setContentsMargins (0 ,0 ,0 ,2 )
         lbl .setMinimumHeight (max (24 ,lbl .fontMetrics ().height ()+4 ))
 
         chk_obj ._wrapped_label =lbl
@@ -316,14 +318,13 @@ class UiTabsMixin :
         left_lay .addWidget (self .lbl_grp_live )
         left_lay .addStretch (1 )
 
-        center_container =QWidget ()
-        center_lay =QHBoxLayout (center_container )
-        center_lay .setContentsMargins (0 ,0 ,0 ,0 )
         self .lbl_dl_mode =QLabel ()
         self .lbl_dl_mode .setObjectName ("HintText")
-        self .lbl_dl_mode .setAlignment (Qt .AlignmentFlag .AlignCenter )
         self .lbl_dl_mode .setStyleSheet ("font-weight: 600;")
-        center_lay .addWidget (self .lbl_dl_mode )
+        self .lbl_transfer_stats =QLabel ()
+        self .lbl_transfer_stats .setObjectName ("HintText")
+        center_container =StatusSwap (self .lbl_dl_mode ,self .lbl_transfer_stats )
+        self .stats_swap =center_container
 
         self .right_container =QWidget ()
         self .right_lay =QHBoxLayout (self .right_container )

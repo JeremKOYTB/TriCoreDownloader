@@ -430,6 +430,50 @@ class SettingsMixin:
         if hasattr(self, "update_dl_mode_label"):
             self.update_dl_mode_label()
 
+    def check_aria2c_missing(self):
+        if getattr(self, "_aria_prompt_active", False) or getattr(self, "_aria_missing_asked", False):
+            return
+        if not self.config.get("use_aria2c", False) or getattr(self, "_is_loading_ui", True):
+            return
+        if getattr(self, "current_console", "") == "WELCOME":
+            return
+        worker = getattr(self, "worker", None)
+        if worker is not None and worker.isRunning():
+            return
+        if find_aria2c(self.config.get("aria2c_path", "")):
+            return
+        self._aria_missing_asked = True
+        self._aria_prompt_active = True
+        try:
+            choice = _message(
+                self,
+                QMessageBox.Icon.Question,
+                self.T("msg_aria_missing"),
+                (
+                    ("btn_aria_reinstall" if can_download() else "btn_aria_install_help", QMessageBox.ButtonRole.AcceptRole),
+                    ("btn_aria_disable", QMessageBox.ButtonRole.DestructiveRole),
+                    ("btn_aria_keep", QMessageBox.ButtonRole.RejectRole),
+                ),
+            )
+            if choice in ("btn_aria_reinstall", "btn_aria_install_help"):
+                try:
+                    offer_aria2c(self)
+                except Exception:
+                    pass
+            if choice == "btn_aria_disable" or not find_aria2c(self.config.get("aria2c_path", "")):
+                if choice != "btn_aria_keep":
+                    self.config["use_aria2c"] = False
+                    self._set_aria_checkbox(False)
+            elif choice != "btn_aria_keep":
+                self._aria_missing_asked = False
+        finally:
+            self._aria_prompt_active = False
+        self.trigger_auto_save()
+        if hasattr(self, "_update_settings_ui"):
+            self._update_settings_ui()
+        if hasattr(self, "update_dl_mode_label"):
+            self.update_dl_mode_label()
+
     def _hold_adv_drawer_visible(self):
         drawer = getattr(self, "adv_drawer", None)
         if drawer is None or not drawer.isVisible():

@@ -28,7 +28,7 @@ from .wiiu_core import (
 )
 from ..config import SAFE_TCP_RCVBUF
 from ..app_downloader import iter_title_csv ,load_title_csv
-from ..app_utils_dialogs import STREAM_READ_SIZE, SlowWatch, counted_transfer, wait_before_retry
+from ..app_utils_dialogs import add_transfer_bytes, STREAM_READ_SIZE, SlowWatch, counted_transfer, wait_before_retry
 CDN_HOSTS =[
 "ccs.cdn.c.shop.nintendowifi.net",
 "ccs.cdn.wup.shop.nintendo.net",
@@ -731,6 +731,8 @@ return_bytes =False ,
             latency_ms =int ((time .monotonic ()-t0 )*1000 )
             data =r .content
             actual_len =len (data )
+            if not os .path .basename (dst_path ).startswith ("title."):
+                add_transfer_bytes (actual_len )
             content_length =int (r .headers .get ("Content-Length",actual_len ))
             if log_cb:
                 log_cb(T_cb("log_debug_headers").format(r.status_code, content_length, latency_ms))
@@ -808,6 +810,7 @@ def _download_segment (session ,url ,file_path ,start ,end ,is_running_cb ,T_cb 
                                 if chunk :
                                     f .write (chunk )
                                     pos +=len (chunk )
+                                    add_transfer_bytes (len (chunk ))
                                     if watch.should_restart(len(chunk), end + 1 - pos):
                                         slow = True
                                         break
@@ -976,6 +979,7 @@ aria2 =None ,
                             if chunk :
                                 f .write (chunk )
                                 total_downloaded +=len (chunk )
+                                add_transfer_bytes (len (chunk ))
                                 if watch.should_restart(len(chunk), target_size - total_downloaded):
                                     slow = True
                                     break
@@ -1050,6 +1054,23 @@ def _verify_all_downloaded_files_present (work_dir :str ,parsed_tmd )->bool :
             if hashlib .sha1 (h3_mem ).digest ()!=c .hash :
                 return False
     return True
+def fetch_tmd_bytes (session ,title_id ,target_version ,is_running_cb ):
+    base =f"{CDN_PATH }/{_normalize_tid (title_id )}"
+    candidates =[f"{base }/tmd.{target_version }"]if target_version is not None else []
+    candidates .append (f"{base }/tmd")
+    for rel in candidates :
+        for _ in range (2 ):
+            if not is_running_cb ():
+                return None
+            try :
+                r =session .get (apply_sticky_cdn (rel ),timeout =FAST_REQ_TIMEOUT )
+                if r .status_code ==200 and r .content :
+                    return r .content
+                if r .status_code ==404 :
+                    break
+            except Exception :
+                _switch_cdn_host_on_error (apply_sticky_cdn (rel ),lambda k :k ,None )
+    return None
 def download_title_files (
 title_id ,
 work_dir ,
@@ -1472,9 +1493,12 @@ keys_dict =None ,
             sha1_aligned =hashlib .sha1 ()
             sha1_full =hashlib .sha1 ()
             processed_size =0
+            sizes_aligned =aligned_size ==c .size
             buf_size =min (1048576 ,max (65536 ,aligned_size ))
             buf =bytearray (buf_size )
             mv =memoryview (buf )
+            out_buf =bytearray (buf_size +16 )
+            out_view =memoryview (out_buf )
             with open (app_p ,"rb",buffering =buf_size )as f :
                 while True :
                     if not is_running_cb ():
@@ -1493,13 +1517,15 @@ keys_dict =None ,
                         dec_chunk =decryptor .update (padded )
                         chunk_len =len (padded )
                     else :
-                        dec_chunk =decryptor .update (raw_view )
+                        written =decryptor .update_into (raw_view ,out_buf )
+                        dec_chunk =out_view [:written ]
                         chunk_len =n_read
-                    sha1_full .update (dec_chunk )
                     if processed_size <c .size :
                         sha1_exact .update (dec_chunk [:min (len (dec_chunk ),c .size -processed_size )])
-                    if processed_size <aligned_size :
-                        sha1_aligned .update (dec_chunk [:min (len (dec_chunk ),aligned_size -processed_size )])
+                    if not sizes_aligned :
+                        sha1_full .update (dec_chunk )
+                        if processed_size <aligned_size :
+                            sha1_aligned .update (dec_chunk [:min (len (dec_chunk ),aligned_size -processed_size )])
                     processed_size +=chunk_len
                     if processed_size >=aligned_size :
                         break
@@ -1508,9 +1534,9 @@ keys_dict =None ,
                 computed_digest =raw_digest
             elif sha1_exact .digest ()==c .hash :
                 computed_digest =sha1_exact .digest ()
-            elif sha1_aligned .digest ()==c .hash :
+            elif not sizes_aligned and sha1_aligned .digest ()==c .hash :
                 computed_digest =sha1_aligned .digest ()
-            elif sha1_full .digest ()==c .hash :
+            elif not sizes_aligned and sha1_full .digest ()==c .hash :
                 computed_digest =sha1_full .digest ()
             else :
                 raise RuntimeError (T_cb ("err_app_sha1_fail").format (app_name ))

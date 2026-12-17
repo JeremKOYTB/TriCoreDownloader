@@ -762,6 +762,96 @@ class UiInteractionsMixin :
         widget =central ,
         )
 
+    def _format_transfer_size (self ,count ):
+        for key ,step in (("unit_gb",1024 **3 ),("unit_mb",1024 **2 ),("unit_kb",1024 )):
+            if count >=step :
+                value =count /step
+                break
+        else :
+            key ,value ="unit_b",float (count )
+        text =f"{value :.0f}"if value >=100 or key =="unit_b"else f"{value :.1f}"
+        return text .replace (".",self .T ("dec_sep"))+" "+self .T (key )
+
+    def _format_transfer_eta (self ,seconds ):
+        seconds =max (1 ,int (seconds +0.5 ))
+        if seconds <60 :
+            return self .T ("eta_s").format (seconds )
+        minutes =-(-seconds //60 )
+        if minutes <60 :
+            return self .T ("eta_min").format (minutes )
+        return self .T ("eta_h").format (minutes //60 ,minutes %60 )
+
+    def _show_extract_stats (self ,label ,snapshot ,now ):
+        done ,total ,started =snapshot
+        if total <=0 :
+            self ._set_stats_shown (False )
+            return
+        done =min (done ,total )
+        sizes =(self ._format_transfer_size (done ),self ._format_transfer_size (total ))
+        elapsed =now -started if started else 0.0
+        if done >0 and elapsed >=1.0 :
+            text =self .T ("stat_extract").format (*sizes ,self ._format_transfer_eta ((total -done )*elapsed /done ))
+        else :
+            text =self .T ("stat_extract_no_eta").format (*sizes )
+        if label .text ()!=text :
+            label .setText (text )
+        self ._set_stats_shown (True )
+
+    def _set_stats_shown (self ,shown ):
+        swap =getattr (self ,"stats_swap",None )
+        if swap is not None :
+            swap .set_stats_shown (shown )
+
+    def _refresh_transfer_stats (self ):
+        label =getattr (self ,"lbl_transfer_stats",None )
+        if label is None :
+            return
+        spinner =getattr (self ,"spinner_timer",None )
+        if spinner is None or not spinner .isActive ():
+            self ._set_stats_shown (False )
+            self ._stats_samples =[]
+            return
+        from .app_utils_dialogs import transfer_snapshot ,extract_snapshot ,transfer_phase
+        import time as _time
+        now =_time .monotonic ()
+        phase =transfer_phase ()
+        if phase =="extract":
+            self ._show_extract_stats (label ,extract_snapshot (),now )
+            return
+        if phase in ("verify","busy"):
+            text =self .T ("stat_verify"if phase =="verify"else "stat_busy")
+            if label .text ()!=text :
+                label .setText (text )
+            self ._set_stats_shown (True )
+            self ._stats_samples =[]
+            return
+        if phase !="download":
+            self ._set_stats_shown (False )
+            self ._stats_samples =[]
+            return
+        done ,total =transfer_snapshot ()
+        samples =self ._stats_samples
+        if samples and done <samples [-1 ][1 ]:
+            samples .clear ()
+        samples .append ((now ,done ))
+        while len (samples )>2 and now -samples [0 ][0 ]>6.0 :
+            samples .pop (0 )
+        span =samples [-1 ][0 ]-samples [0 ][0 ]
+        speed =(samples [-1 ][1 ]-samples [0 ][1 ])/span if span >0 else 0.0
+        shown_done =done
+        speed_txt =self ._format_transfer_size (int (speed ))
+        if total >0 and done <total :
+            sizes =(speed_txt ,self ._format_transfer_size (shown_done ),self ._format_transfer_size (total ))
+            if speed <1024 :
+                text =self .T ("stat_line_no_eta").format (*sizes )
+            else :
+                text =self .T ("stat_line").format (*sizes ,self ._format_transfer_eta ((total -shown_done )/speed ))
+        else :
+            text =self .T ("stat_line_no_total").format (speed_txt ,self ._format_transfer_size (shown_done ))
+        if label .text ()!=text :
+            label .setText (text )
+        self ._set_stats_shown (True )
+
     def _step_spinner (self ):
         if hasattr (self ,"lbl_dl_mode")and getattr (self ,"spinner_frames",None ):
             frame =self .spinner_frames [self .spinner_idx %len (self .spinner_frames )]
@@ -945,10 +1035,7 @@ class UiInteractionsMixin :
             ]
             for r_btn in extra_ctr_radios :
                 if r_btn is not None :
-                    was_vis =r_btn .isVisible ()
                     r_btn .setVisible (show_other_ctr )
-                    if show_other_ctr and not was_vis and hasattr (self ,"animate_widget_fade"):
-                        self .animate_widget_fade (r_btn ,150 )
             if not show_other_ctr and any (r_btn is not None and r_btn .isChecked ()for r_btn in extra_ctr_radios ):
                 if hasattr (self ,"radio_ctr_eur"):
                     self .radio_ctr_eur .setChecked (True )
@@ -1097,6 +1184,11 @@ class UiInteractionsMixin :
             self.tabs.setCurrentIndex(index)
             if self.config.get("rainbow_mode", False) and hasattr(self, "tick_rainbow"):
                 self.tick_rainbow(force=True)
+            if index == 0:
+                if hasattr(self, "update_dl_mode_label"):
+                    self.update_dl_mode_label()
+                if hasattr(self, "check_aria2c_missing"):
+                    QTimer.singleShot(250, self.check_aria2c_missing)
 
         self .sync_nav_buttons (index )
         crossfade (self .tabs ,show_tab )

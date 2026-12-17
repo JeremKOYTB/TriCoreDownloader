@@ -22,7 +22,10 @@ from .worker_ops import (
     clear_meta_cache,
     abort_downloads,
     reset_downloads,
+    fetch_tmd_bytes,
 )
+from ..app_utils_dialogs import reset_transfer_stats, begin_extract_phase, add_extract_bytes, set_transfer_phase
+from ..disk_space import estimate_total_size, required_bytes, ensure_free_space
 from ..Languages.locales import get_locale_dict
 from ..config import format_title_label
 from ..app_downloader import create_downloader
@@ -536,6 +539,25 @@ class CtrDownloaderWorker(QThread):
             self._current_extract_dir = base_out_dir / f"Extracted_{fw_folder_name}"
             self._current_tmp_dir = self._current_out_dir / "tmp"
 
+            total_bytes, unknown_sizes = estimate_total_size(
+                titles_to_download,
+                lambda item: fetch_tmd_bytes(item[0], item[1], self._is_stopped_cb),
+                self.max_workers_dl,
+                self._is_stopped_cb,
+            )
+            if self._is_stopped:
+                return self._handle_stop()
+            reset_transfer_stats(total_bytes)
+            if total_bytes > 0:
+                needed = required_bytes(total_bytes, 1 + int(will_decrypt) + int(will_extract))
+                if verbose_logs:
+                    self.debug_log(
+                        self.T("log_disk_estimate").format(
+                            f"{total_bytes / 1024 ** 3:.2f}", f"{needed / 1024 ** 3:.2f}", unknown_sizes
+                        )
+                    )
+                ensure_free_space(base_out_dir, needed, self.T)
+
             if (self._current_out_dir.exists() and any(self._current_out_dir.iterdir())) or (
                 will_extract
                 and self._current_extract_dir.exists()
@@ -578,6 +600,7 @@ class CtrDownloaderWorker(QThread):
             successful_downloads = []
             failed_downloads = []
             completed_downloads = 0
+            set_transfer_phase("download")
 
             if verbose_logs:
                 self.debug_log("\n==================================================", raw=True)
@@ -639,6 +662,7 @@ class CtrDownloaderWorker(QThread):
                     except Exception as e:
                         failed_downloads.append((t_id, str(e)))
 
+            set_transfer_phase("verify")
             self._active_executor = None
             if self._is_stopped:
                 return self._handle_stop()
@@ -736,6 +760,7 @@ class CtrDownloaderWorker(QThread):
             verified_titles.sort(key=lambda x: (-x[2], x[0]))
             built_titles = []
             completed_builds = 0
+            set_transfer_phase("busy")
 
             if verbose_logs:
                 self.debug_log("\n==================================================", raw=True)
@@ -884,6 +909,11 @@ class CtrDownloaderWorker(QThread):
             if will_extract and built_titles:
                 total_extract = len(built_titles)
                 completed_extractions = 0
+                cia_sizes = {}
+                for t_id, _, _ in built_titles:
+                    found = sorted(self._current_out_dir.glob(f"{t_id}_v*.cia"))
+                    cia_sizes[t_id] = found[-1].stat().st_size if found else 0
+                begin_extract_phase(sum(cia_sizes.values()))
 
                 if verbose_logs:
                     self.debug_log("\n==================================================", raw=True)
@@ -923,6 +953,7 @@ class CtrDownloaderWorker(QThread):
                             if not success and not self._is_stopped:
                                 failed_extractions.append(t_id)
 
+                            add_extract_bytes(cia_sizes.get(t_id, 0))
                             completed_extractions += 1
                             global_current_step += w_ext
                             percent = (completed_extractions * 100) // total_extract
@@ -937,6 +968,7 @@ class CtrDownloaderWorker(QThread):
                     if self._is_stopped:
                         return self._handle_stop()
 
+                    set_transfer_phase("busy")
                     valid_dirs, verified_files = self._verify_extracted_tree(self._current_extract_dir)
                     if failed_extractions or valid_dirs == 0 or verified_files == 0:
                         self._robust_rmtree(self._current_extract_dir)
